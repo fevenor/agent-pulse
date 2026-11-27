@@ -84,7 +84,7 @@ adapters:
   managed: {}
 ```
 
-每次启动Bridge检查一次；正常运行或重连不检查，不耗费资源检测adapter更新。setup和显式同步按上述最小间隔检查，--force-sync绕过节流但不重下相同包，也不绕过安全校验。检查失败时setup使用可信本地副本；选中来源缺必需包时明确报告未完成。也可手动执行：
+每次启动Bridge完成一次检查；首次因离线等原因尚未成功时在后台退避重试，成功后正常运行或重连不再检查，不持续检测adapter更新。本机IPC先启动，不等待远程配置或适配准备。setup和显式同步按上述最小间隔检查，--force-sync绕过节流但不重下相同包，也不绕过安全校验。检查失败时setup使用可信本地副本；选中来源缺必需包时明确报告未完成。也可手动执行：
 
 ```sh
 ./bin/agent-pulse-bridge sync-adapters --config config/bridge.local.yaml

@@ -224,18 +224,34 @@ func (h *Hub) Accept(ctx context.Context, e protocol.Event) (bool, error) {
 		return false, err
 	}
 	var seq, nameSequence int64
-	var previousState string
-	err = tx.QueryRowContext(ctx, `SELECT last_sequence,name_sequence,state FROM sessions WHERE source_id=? AND agent=? AND session_id=?`, e.SourceID, e.Agent, e.SessionID).Scan(&seq, &nameSequence, &previousState)
+	var previousState, lastEventID string
+	err = tx.QueryRowContext(ctx, `SELECT last_sequence,name_sequence,state,last_event_id FROM sessions WHERE source_id=? AND agent=? AND session_id=?`, e.SourceID, e.Agent, e.SessionID).Scan(&seq, &nameSequence, &previousState, &lastEventID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
+	stateOnly := e.Kind == "session.observed"
 	apply := e.State() != "" && !e.Historical && (e.Sequence == 0 || seq == 0 || e.Sequence > seq)
+	if stateOnly && (err != nil || lastEventID != e.BasedOnEventID || previousState == "closed" || previousState == "failed" || previousState == "interrupted") {
+		apply = false
+	}
+	// 纯目标观察不能抢先解除实际输入/批准等待，须由真实恢复事件解除。
+	if stateOnly && apply && previousState == "waiting" {
+		var kind string
+		if err = tx.QueryRowContext(ctx, "SELECT json_extract(payload,'$.kind') FROM events WHERE event_id=?", lastEventID).Scan(&kind); err != nil {
+			return false, err
+		}
+		if (kind == "input.required" || kind == "approval.required") && e.SessionState != "unknown" {
+			apply = false
+		}
+	}
 	// 来源故障不能覆盖已经确认的完成、失败、中断或关闭。
 	if e.Kind == "observation.lost" && previousState != "running" && previousState != "waiting" {
 		apply = false
 	}
-	// 旧连接缓存的运行活动仍存历史，但不能在重连后恢复任务运行和唤醒。
-	if current := h.devices["bridge:"+e.SourceID]; current != nil && e.State() == "running" && current.device.CollectorID != e.CollectorID {
+	// 旧连接不能恢复运行；带继续运行标记的阶段结果仍须保留通知，不能当作普通活动丢掉。
+	staleContinuation := false
+	if current := h.devices["bridge:"+e.SourceID]; current != nil && (e.State() == "running" || stateOnly) && current.device.CollectorID != e.CollectorID {
+		staleContinuation = apply && e.Kind == "turn.completed" && e.SessionState == "running"
 		apply = false
 	}
 	// 观察进程可在原生关闭hook之后交付最终结果：保留完成/失败提醒，但不能重新打开会话。
@@ -260,7 +276,7 @@ func (h *Hub) Accept(ctx context.Context, e protocol.Event) (bool, error) {
 	}
 
 	if apply {
-		if e.State() == "running" {
+		if e.Kind == "session.started" || e.Kind == "session.resumed" || e.Kind == "activity.observed" {
 			// 会话继续运行即视为此前提醒已处理；复用用户级已读，不删除失效提醒或历史。
 			if _, err = tx.ExecContext(ctx, `INSERT INTO reads(event_id,read_at)
 SELECT event_id,? FROM events
@@ -274,8 +290,10 @@ WHERE source_id=? AND agent=? AND session_id=? AND notify=1
 			seq = e.Sequence
 		}
 		// 关闭会话解除等待，但不会撤销刚产生的完成、失败或中断通知。
-		if _, err = tx.ExecContext(ctx, `UPDATE events SET valid=0 WHERE source_id=? AND agent=? AND session_id=? AND valid=1 AND (? <> 'session.closed' OR json_extract(payload,'$.kind') IN ('input.required','approval.required'))`, e.SourceID, e.Agent, e.SessionID, e.Kind); err != nil {
-			return false, err
+		if !stateOnly {
+			if _, err = tx.ExecContext(ctx, `UPDATE events SET valid=0 WHERE source_id=? AND agent=? AND session_id=? AND valid=1 AND (? <> 'session.closed' OR json_extract(payload,'$.kind') IN ('input.required','approval.required'))`, e.SourceID, e.Agent, e.SessionID, e.Kind); err != nil {
+				return false, err
+			}
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO sessions(source_id,agent,session_id,state,title,project,last_event_id,last_sequence,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,agent,session_id) DO UPDATE SET state=excluded.state,project=excluded.project,last_event_id=excluded.last_event_id,last_sequence=excluded.last_sequence,updated_at=excluded.updated_at`, e.SourceID, e.Agent, e.SessionID, e.State(), title, e.Project, e.EventID, seq, now)
 		if err != nil {
@@ -292,11 +310,13 @@ WHERE source_id=? AND agent=? AND session_id=? AND notify=1
 			}
 		}
 
-		if _, err = tx.ExecContext(ctx, `UPDATE session_management SET override_state='',override_at='',revision=revision+1 WHERE source_id=? AND agent=? AND session_id=? AND override_state<>''`, e.SourceID, e.Agent, e.SessionID); err != nil {
-			return false, err
+		if !stateOnly {
+			if _, err = tx.ExecContext(ctx, `UPDATE session_management SET override_state='',override_at='',revision=revision+1 WHERE source_id=? AND agent=? AND session_id=? AND override_state<>''`, e.SourceID, e.Agent, e.SessionID); err != nil {
+				return false, err
+			}
 		}
 	}
-	if lateFinal && title != "" && (e.Sequence == 0 && nameSequence == 0 || e.Sequence > nameSequence) {
+	if (lateFinal || staleContinuation) && title != "" && (e.Sequence == 0 && nameSequence == 0 || e.Sequence > nameSequence) {
 		if e.Sequence > nameSequence {
 			nameSequence = e.Sequence
 		}
@@ -304,11 +324,11 @@ WHERE source_id=? AND agent=? AND session_id=? AND notify=1
 			return false, err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO events(event_id,source_id,agent,session_id,payload,notify,valid,received_at) VALUES(?,?,?,?,?,?,?,?)`, e.EventID, e.SourceID, e.Agent, e.SessionID, payload, e.Notifies(), (apply || lateFinal) && e.Notifies(), now)
+	_, err = tx.ExecContext(ctx, `INSERT INTO events(event_id,source_id,agent,session_id,payload,notify,valid,received_at) VALUES(?,?,?,?,?,?,?,?)`, e.EventID, e.SourceID, e.Agent, e.SessionID, payload, e.Notifies(), (apply || lateFinal || staleContinuation) && e.Notifies(), now)
 	if err != nil {
 		return false, err
 	}
-	if (apply || lateFinal) && e.Notifies() {
+	if (apply || lateFinal || staleContinuation) && e.Notifies() {
 		for _, ch := range h.channels {
 			_, err = tx.ExecContext(ctx, `INSERT INTO push_jobs(event_id,channel,next_at) SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM reads WHERE event_id=?)`, e.EventID, ch.Name, now, e.EventID)
 			if err != nil {

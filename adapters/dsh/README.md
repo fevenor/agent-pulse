@@ -12,7 +12,7 @@
 | `session/event` `turn/start`，本进程首次看到该会话 | `session.resumed` | 宿主重启后恢复的会话只在用户真正继续时报告一次，不在启动时批量报告 |
 | `session/event` `turn/start`，后续轮次 | `activity.observed` | 等待中的会话先恢复运行 |
 | `session/event` `assistant/message` | 不发事件，缓存本轮最高步骤的可见 text 块 | 不取 reasoning、工具调用块或历史 |
-| `session/event` `turn/end` reason=`completed` | `turn.completed`，附缓存的最终回答 | 正文为空时明确提示未取得 |
+| `session/event` `turn/end` reason=`completed` | `turn.completed`，附缓存的最终回答 | Goal仍active且armed时附session_state=running，提醒照常投递；正文为空时明确提示未取得 |
 | `turn/end` reason=`error` | `run.failed`，正文为 `error.message` | |
 | `turn/end` reason=`aborted` / `interrupted` | `run.interrupted`，正文按取消来源 | |
 | `turn/end` reason=`blocked` | `run.interrupted`，正文"本轮未执行任何步骤" | 不当作完成提醒 |
@@ -23,6 +23,8 @@
 | `session/event` `tool/result` 带 `error` 或 `isError` | `tool.failed`，正文为工具名与 `error.reason` | 普通记录，不等于主任务失败 |
 | `session/event` `session/title` | `session.renamed` | 由 `sessionTitle` 包 merge 的扩展事件 |
 | `workspace/session-archived` | `session.closed` | 仅对本进程观察过的主会话 |
+
+`goal/changed`、`goal/activation-changed`和`agent/status`驱动主会话的只读目标观察；只有主轮次空闲且没有未决输入/批准时才提交`session.observed`。active且armed为running，paused/complete或active但disarmed为idle，blocked为waiting，状态读取失败为unknown。观察引用上一条生效事件，不发送Goal正文、子任务内容或新的结果提醒。代理释放/插件卸载将仍在执行的Goal降为unknown，卸载最多等待既有递交队列800毫秒。
 
 `agent/error` 不单独转换：轮次终态以持久化的 `turn/end` 为准，避免同一失败产生两条提醒。
 
@@ -72,3 +74,11 @@ pnpm check
 
 
 本机递交在后台按会话串行进行，单次 IPC 仍限 200ms；短暂断连、超时、429/5xx 最多尝试三次，间隔 50/100ms，同一次事件保持 ID、时间和正文。队列最多 256 条、2 MiB；永久拒绝、重试耗尽或容量满会诊断，宿主继续运行。队列只在内存，插件卸载会中止递交，不保证跨宿主重启或长时间故障补发；步骤心跳不能替代完成/失败/等待事件的交付。DSH ACP 本轮不纳入支持验收。
+
+## 目标模式与部署边界
+
+0.1.4将主代理阶段结果与整个Goal是否继续分开。目标生命周期由宿主goals.get(agent)和真实变化事件确认，不根据子进程数量、子代理驻留槽位或回答文本推断。状态观察不自动标读或撤销已投递结果，真实下一轮开始仍执行原有自动已读。失败、取消和最大输出限制按原轮次终态处理。
+
+此版本需要支持session_state和session.observed的Hub、Relay及Bridge；应先升级接收与转发组件，再启用新适配包。旧接收端严格校验不能接收新字段或事件。数据库结构不变，不迁移或清空数据；已签名0.1.3包不得覆盖，新包按递增签名索引发布。
+
+实际Linux/DSH目标场景的隔离测试入口及授权方式见[端到端测试](../../tests/e2e/README.md#dsh目标模式)。

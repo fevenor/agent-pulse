@@ -184,32 +184,60 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		resolved, resolveErr := clientconfig.Resolve(context.Background(), c, absolutePath)
-		if resolveErr != nil {
-			slog.Warn("Hub 客户端配置读取失败，将使用本地可用配置", "原因", resolveErr)
-		}
-		c = resolved
-		b := bridge.New(c)
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
-		listener, listenErr := localipc.Listen(c.Listen)
-		if listenErr != nil {
-			return listenErr
-		}
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() { defer wg.Done(); b.Run(ctx) }()
-		go func() { defer wg.Done(); adapters.Run(ctx, c, absolutePath, b.ConnectionChanges()) }()
-		slog.Info("Bridge 已启动", "listen", c.Listen, "source_id", c.SourceID)
-		err = transport.ServeListener(ctx, listener, b.Handler())
-		cancel()
-		wg.Wait()
-		return err
+		return serveBridge(ctx, c, absolutePath)
+
 	default:
 		printHelp(os.Stderr)
 		return fmt.Errorf("未知命令：%s", os.Args[1])
 	}
 }
+
+// 本机监听先就绪；远程发现和适配准备均不阻塞 Tray 启动。
+func serveBridge(ctx context.Context, original config.Bridge, path string) error {
+	c, err := clientconfig.Cached(original, path)
+	if err != nil {
+		slog.Warn("Hub 客户端缓存不可用，将使用本地配置", "原因", err)
+	}
+	listener, err := localipc.Listen(c.Listen)
+	if err != nil {
+		return err
+	}
+	b := bridge.New(c)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() { defer wg.Done(); b.Run(ctx) }()
+	go func() { defer wg.Done(); adapters.Run(ctx, original, path, b.ConnectionChanges()) }()
+	go func() {
+		defer wg.Done()
+		retry := time.Second
+		for ctx.Err() == nil {
+			resolved, err := clientconfig.Refresh(ctx, original, path)
+			if err == nil {
+				b.SetRelay(resolved.RelayURL, resolved.RelayToken)
+				return
+			}
+			slog.Warn("Hub 客户端配置暂不可用，稍后重试", "原因", err)
+			timer := time.NewTimer(retry)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			retry = min(retry*2, 30*time.Second)
+		}
+	}()
+	slog.Info("Bridge 已启动", "listen", c.Listen, "source_id", c.SourceID)
+	err = transport.ServeListener(ctx, listener, b.Handler())
+	cancel()
+	wg.Wait()
+	return err
+}
+
 func defaultConfigPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {

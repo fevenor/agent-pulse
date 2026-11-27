@@ -583,43 +583,151 @@ pub fn borderless(w: &Window, no_activate: bool) {
         );
     }
 }
-pub fn place_list(w: &Window, anchor: Option<HWND>, height: f32) {
+#[derive(Clone, Copy)]
+pub struct ListPlacement {
+    left: i32,
+    bottom: i32,
+}
+
+pub fn list_height(rows: usize) -> f32 {
+    (rows.min(6) as f32 * 64. + 136.).clamp(180., 480.)
+}
+
+fn list_rect(
+    work: windows::Win32::Foundation::RECT,
+    scale: f32,
+    anchor: ListPlacement,
+    rows: usize,
+) -> windows::Win32::Foundation::RECT {
+    let margin = (10. * scale) as i32;
+    let width = ((360. * scale) as i32).min((work.right - work.left - 2 * margin).max(1));
+    let height =
+        ((list_height(rows) * scale) as i32).min((work.bottom - work.top - 2 * margin).max(1));
+    let left = anchor.left.clamp(
+        work.left + margin,
+        (work.right - width - margin).max(work.left + margin),
+    );
+    let top = (anchor.bottom - height).clamp(
+        work.top + margin,
+        (work.bottom - height - margin).max(work.top + margin),
+    );
+    windows::Win32::Foundation::RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+pub fn place_list(w: &Window, anchor: Option<HWND>, rows: usize) -> ListPlacement {
     let scale = w.scale_factor();
     let p = cursor();
     let work = work_area(p);
     let width = (360. * scale) as i32;
-    let height = (height * scale) as i32;
     let margin = (10. * scale) as i32;
-    let (x, y) = if let Some(a) = anchor {
+    let target = if let Some(a) = anchor {
         let r = rect(a);
-        let x = if r.left - width - margin >= work.left {
-            r.left - width - margin
-        } else {
-            r.right + margin
-        };
-        (x, r.bottom - height)
+        ListPlacement {
+            left: if r.left - width - margin >= work.left {
+                r.left - width - margin
+            } else {
+                r.right + margin
+            },
+            bottom: r.bottom,
+        }
     } else {
-        (p.x - width, p.y - height - margin)
+        ListPlacement {
+            left: p.x - width,
+            bottom: p.y - margin,
+        }
     };
+    let r = list_rect(work, scale, target, rows);
     unsafe {
         let _ = SetWindowPos(
             handle(w),
             Some(HWND_TOPMOST),
-            x.clamp(
-                work.left + margin,
-                (work.right - width - margin).max(work.left + margin),
-            ),
-            y.clamp(
-                work.top + margin,
-                (work.bottom - height - margin).max(work.top + margin),
-            ),
-            width,
-            height,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
             SWP_NOACTIVATE,
         );
     }
     show(w, true);
+    ListPlacement {
+        left: r.left,
+        bottom: r.bottom,
+    }
 }
+// 复用打开时的屏幕锚点，切换页签不跟随鼠标跳位，也不重新抢焦点。
+pub fn resize_list(w: &Window, anchor: ListPlacement, rows: usize) {
+    let current = rect(handle(w));
+    let work = work_area(POINT {
+        x: current.left,
+        y: current.bottom - 1,
+    });
+    let target = list_rect(work, w.scale_factor(), anchor, rows);
+    if current == target {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            handle(w),
+            None,
+            target.left,
+            target.top,
+            target.right - target.left,
+            target.bottom - target.top,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+    queue_layout(handle(w));
+}
+
+#[cfg(test)]
+mod list_size_tests {
+    use super::*;
+    #[test]
+    fn tab_changes_resize_upward_and_respect_work_area() {
+        let work = windows::Win32::Foundation::RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let anchor = ListPlacement {
+            left: -400,
+            bottom: 1000,
+        };
+        let small = list_rect(work, 1., anchor, 1);
+        let large = list_rect(work, 1., anchor, 40);
+        assert_eq!(small.bottom, large.bottom);
+        assert_eq!(small.left, large.left);
+        assert_eq!(small.bottom - small.top, 200);
+        assert_eq!(large.bottom - large.top, 480);
+        let compact = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 400,
+        };
+        let high_dpi = list_rect(
+            compact,
+            2.,
+            ListPlacement {
+                left: 500,
+                bottom: 390,
+            },
+            40,
+        );
+        assert!(
+            high_dpi.left >= 20
+                && high_dpi.top >= 20
+                && high_dpi.right <= 620
+                && high_dpi.bottom <= 380
+        );
+    }
+}
+
 pub fn place_detail(w: &Window) {
     let work = work_area(cursor());
     let scale = w.scale_factor();
@@ -678,6 +786,38 @@ mod display_guard_tests;
 
 #[cfg(test)]
 mod bridge_tests {
+    #[test]
+    #[ignore = "需要构建内置 Bridge，显式验证离线启动"]
+    fn bridge_offline_startup_does_not_wait_for_remote_configuration() {
+        let root = std::env::temp_dir().join(format!("bridge-offline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let _connection = listener.accept().unwrap();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(8));
+        });
+        let config = root.join("bridge.yaml");
+        std::fs::write(&config,serde_json::to_vec(&serde_json::json!({"source_id":format!("offline-{}",uuid::Uuid::new_v4()),"hub_url":format!("http://{address}")})).unwrap()).unwrap();
+        let settings = agent_pulse_tray::settings::Settings {
+            bridge_enabled: true,
+            bridge_config: config,
+            data_dir: root.clone(),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let result = super::Bridge::start(&settings);
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        server.join().unwrap();
+        let mut bridge = result.expect("Hub 不回应时本机接入仍须启动").unwrap();
+        assert!(elapsed < std::time::Duration::from_secs(3));
+        assert!(bridge.child.try_wait().unwrap().is_none());
+        assert_eq!(bridge.pending_events().unwrap(), 0);
+        drop(bridge);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     use super::{Bridge, bridge_query};
     use agent_pulse_tray::settings::Settings;
     use std::{

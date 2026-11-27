@@ -5,6 +5,7 @@ pub mod instance;
 pub mod model;
 pub mod power;
 pub mod preferences;
+pub mod reading;
 pub mod sessions;
 pub mod settings;
 pub mod sync;

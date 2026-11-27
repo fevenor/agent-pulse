@@ -131,12 +131,11 @@ with (temp / "hub.log").open("w", encoding="utf-8") as log:
         event('linux-test', 'main', 'activity.observed', 3, '迟到事件携带的旧标题')
         wait_for(f"Boolean({row('Agent 中改名后的最新名称')})")
 
-        # 归档不清除未读，只从活跃计数排除；明确已读仍须 Hub 确认。
+        # 归档同时清除全部既有未读，并从活跃计数排除。
         manage("linux-test", "waiting", archived=True)
         counts(1, 0)
-        wait_for("parseInt(document.querySelectorAll('.stats strong')[2].textContent)===1")
+        wait_for("parseInt(document.querySelectorAll('.stats strong')[2].textContent)===0")
         browser("click", "nav button:nth-child(2)")
-        browser("click", ".reminders article button")
         wait_for("document.body.textContent.includes('没有未读提醒')")
         assert api("snapshot")["unread"] == []
         browser("click", "nav button:first-child")

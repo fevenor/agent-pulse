@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     #[serde(skip)]
@@ -20,6 +20,8 @@ pub struct Settings {
     pub state_file: PathBuf,
     #[serde(default = "default_away_minutes")]
     pub away_after_minutes: u64,
+    #[serde(default = "default_auto_read_delay_ms")]
+    pub auto_read_delay_ms: u64,
     pub bridge_enabled: bool,
     pub bridge_config: PathBuf,
     #[serde(skip)]
@@ -29,6 +31,67 @@ pub struct Settings {
 }
 fn default_away_minutes() -> u64 {
     10
+}
+
+pub const fn default_auto_read_delay_ms() -> u64 {
+    1500
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            preferences: Default::default(),
+            discovered_relay: Default::default(),
+            hub_url: String::new(),
+            host_name: String::new(),
+            token: String::new(),
+            relay_url: String::new(),
+            relay_token: String::new(),
+            state_file: PathBuf::new(),
+            away_after_minutes: default_away_minutes(),
+            auto_read_delay_ms: default_auto_read_delay_ms(),
+            bridge_enabled: false,
+            bridge_config: PathBuf::new(),
+            config_path: PathBuf::new(),
+            data_dir: PathBuf::new(),
+        }
+    }
+}
+pub fn parse_auto_read_seconds(value: &str) -> Result<u64, &'static str> {
+    let invalid = "请输入 0.1 至 60 秒，最多一位小数";
+    let value = value.trim();
+    let mut parts = value.split('.');
+    let whole = parts.next().unwrap_or("");
+    let fraction = parts.next();
+    if parts.next().is_some() || (!whole.is_empty() && !whole.bytes().all(|c| c.is_ascii_digit())) {
+        return Err(invalid);
+    }
+    let whole = if whole.is_empty() && fraction.is_some() {
+        0
+    } else {
+        whole.parse::<u64>().map_err(|_| invalid)?
+    };
+    let decimal = match fraction {
+        None => 0,
+        Some(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_digit() => {
+            (s.as_bytes()[0] - b'0') as u64
+        }
+        _ => return Err(invalid),
+    };
+    let ms = whole
+        .checked_mul(1000)
+        .and_then(|n| n.checked_add(decimal * 100))
+        .ok_or(invalid)?;
+    validate_auto_read_delay(ms).map_err(|_| invalid)?;
+    Ok(ms)
+}
+pub fn auto_read_seconds(ms: u64) -> String {
+    format!("{}.{:01}", ms / 1000, (ms % 1000) / 100)
+}
+fn validate_auto_read_delay(ms: u64) -> Result<(), String> {
+    if !(100..=60000).contains(&ms) || !ms.is_multiple_of(100) {
+        return Err("自动已读时间须为 100 至 60000 毫秒，且为 100 的整数倍".into());
+    }
+    Ok(())
 }
 
 impl Settings {
@@ -57,6 +120,7 @@ impl Settings {
         let mut settings: Self =
             serde_yaml::from_slice(&fs::read(&config).map_err(|_| "无法读取客户端配置")?)
                 .map_err(|_| "客户端配置格式无效或包含未知配置项")?;
+        validate_auto_read_delay(settings.auto_read_delay_ms)?;
         if settings.away_after_minutes > 1440 {
             return Err("离开检测时间须为0至1440分钟；0表示关闭".into());
         }
@@ -218,6 +282,15 @@ impl Settings {
             serde_yaml::Value::Number(minutes.into()),
         )
     }
+    pub fn set_auto_read_delay(path: &Path, ms: u64) -> Result<(), String> {
+        validate_auto_read_delay(ms)?;
+        Self::set_scalar(
+            path,
+            "auto_read_delay_ms",
+            &ms.to_string(),
+            serde_yaml::Value::Number(ms.into()),
+        )
+    }
     fn set_scalar(
         path: &Path,
         key: &str,
@@ -311,6 +384,53 @@ struct BridgeBootstrap<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_read_delay_defaults_validates_and_preserves_other_settings() {
+        use super::*;
+        let defaults: Settings = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(defaults.auto_read_delay_ms, 1500);
+        assert_eq!(Settings::default().auto_read_delay_ms, 1500);
+        for (value, ms) in [
+            ("0.1", 100),
+            ("1.5", 1500),
+            ("3", 3000),
+            ("60.0", 60000),
+            (".5", 500),
+        ] {
+            assert_eq!(parse_auto_read_seconds(value), Ok(ms));
+        }
+        for value in ["", "0", "-1", "60.1", "1.55", "NaN", "inf", "1e2", "1.0.0"] {
+            assert!(parse_auto_read_seconds(value).is_err(), "{value}");
+        }
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("tray.yaml");
+        std::fs::write(
+            &path,
+            "# 保留说明\nhub_url: http://127.0.0.1:1\nauto_read_delay_ms: 1500 # 阅读偏好\n",
+        )
+        .unwrap();
+        Settings::set_auto_read_delay(&path, 3200).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("# 保留说明") && after.contains("# 阅读偏好"));
+        assert_eq!(
+            Settings::load_at(Some(&path), &dir.join("tray.exe"))
+                .unwrap()
+                .auto_read_delay_ms,
+            3200
+        );
+        assert!(Settings::set_auto_read_delay(&path, 0).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        Settings::set_auto_read_delay(&path, 1500).unwrap();
+        assert_eq!(
+            Settings::load_at(Some(&path), &dir.join("tray.exe"))
+                .unwrap()
+                .auto_read_delay_ms,
+            1500
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn away_minutes_default_and_save_preserve_other_configuration() {
         let defaults: super::Settings = serde_yaml::from_str("hub_url: \"\"\n").unwrap();

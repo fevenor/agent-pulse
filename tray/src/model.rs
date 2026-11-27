@@ -140,6 +140,7 @@ pub fn event_label(kind: &str) -> &'static str {
         "run.failed" => "执行失败",
         "run.interrupted" => "执行中断",
         "observation.lost" => "状态待确认",
+        "session.observed" => "任务状态更新",
         _ => "状态记录",
     }
 }

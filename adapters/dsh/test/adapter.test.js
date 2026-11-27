@@ -166,3 +166,19 @@ test("每次归档和实时等待恢复具有独立身份，同毫秒也不冲�
   const session = { id: "s1", header: {} };
   assert.notEqual(resumed(source, session, {}).event_id, resumed(source, session, {}).event_id);
 });
+
+
+test("目标运行状态区分持久阶段与本次启用，只有正常完成可继续运行", async () => {
+  const {goalState,observedState}=await import("../adapter.js");
+  assert.equal(goalState({phase:"active",activation:"armed"}),"running");
+  assert.equal(goalState({phase:"active",activation:"disarmed"}),"idle");
+  assert.equal(goalState({phase:"blocked",activation:"armed"}),"waiting");
+  for(const phase of ["paused","complete"])assert.equal(goalState({phase,activation:"disarmed"}),"idle");
+  assert.equal(goalState({phase:"active"}),"unknown");
+  const session={id:"goal",header:{cwd:"/work"}};
+  const result=turnEnd(source,session,durable("turn/end",3,{turn:1,reason:{kind:"completed"}}),"阶段结果","目标",true);
+  assert.equal(result.session_state,"running");assert.equal(result.kind,"turn.completed");
+  for(const kind of ["error","aborted","max-tokens","blocked"])assert.equal(turnEnd(source,session,durable("turn/end",4,{turn:1,reason:{kind}}),"正文","目标",true).session_state,undefined);
+  const observation=observedState(source,session,result.event_id,"idle","目标");
+  assert.equal(observation.kind,"session.observed");assert.equal(observation.based_on_event_id,result.event_id);assert.equal(observation.sequence,undefined);assert.equal(observation.body,"");
+});

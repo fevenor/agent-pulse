@@ -21,6 +21,7 @@ export const labels = {
   "input.required": "等待输入",
   "tool.failed": "工具执行失败",
   "session.renamed": "会话名称已更新",
+  "session.observed": "目标状态已更新",
 };
 
 export function visibleBody(value, limit = BODY_LIMIT) {
@@ -96,13 +97,15 @@ export function buildEvent(source, sessionId, cwd, kind, { body = "", seq, time,
 const cancelLabels = { user: "用户取消", parent: "父代理取消", hook: "钩子要求停止", disposed: "宿主释放" };
 
 // turn/end 是持久化提交后的终态；completed 附带本轮最后一条助手消息的可见文本。
-export function turnEnd(source, session, event, finalText = "", sessionTitle = "") {
+export function turnEnd(source, session, event, finalText = "", sessionTitle = "", continuing = false) {
   const { turn, reason } = event.data ?? {};
   const base = { seq: event.seq, time: event.time, sessionTitle };
   const cwd = session?.header?.cwd ?? "";
   const id = String(session.id);
   if (reason?.kind === "completed") {
-    return buildEvent(source, id, cwd, "turn.completed", { ...base, body: finalText || "本轮完成；原生正文未取得，请在 DSH 中查看。" });
+    const result = buildEvent(source, id, cwd, "turn.completed", { ...base, body: finalText || "本轮完成；原生正文未取得，请在 DSH 中查看。" });
+    if (continuing) result.session_state = "running";
+    return result;
   }
   if (reason?.kind === "error") {
     return buildEvent(source, id, cwd, "run.failed", { ...base, body: `失败原因：${reason.error?.message || reason.error?.code || "模型请求失败"}` });
@@ -121,6 +124,23 @@ export function turnEnd(source, session, event, finalText = "", sessionTitle = "
   }
   // forked：会话被分叉，由分叉后的会话继续报告；不生成终态。
   return undefined;
+}
+
+// 只读目标生命周期，不采集目标正文；缺少或未知形态不能猜测正在执行。
+export function goalState(goal) {
+  if (!goal) return "idle";
+  if (goal.phase === "blocked") return "waiting";
+  if (goal.phase === "paused" || goal.phase === "complete") return "idle";
+  if (goal.phase === "active" && goal.activation === "armed") return "running";
+  if (goal.phase === "active" && goal.activation === "disarmed") return "idle";
+  return "unknown";
+}
+
+export function observedState(source, session, basedOn, state, sessionTitle = "") {
+  const result = buildEvent(source, String(session.id), session.header?.cwd ?? "", "session.observed", { salt: randomUUID(), sessionTitle });
+  result.session_state = state;
+  result.based_on_event_id = basedOn;
+  return result;
 }
 
 export function turnStart(source, session, event, kind, sessionTitle = "") {

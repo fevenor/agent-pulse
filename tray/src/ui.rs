@@ -25,9 +25,8 @@ pub struct Shared {
     pub selected: Option<SessionKey>,
     pub history: Vec<Event>,
     pub expanded_events: BTreeSet<String>,
-    pub visible_events: BTreeSet<String>,
-    pub visible_elapsed: std::collections::BTreeMap<String, std::time::Duration>,
-    pub read_requested: BTreeSet<String>,
+    pub reading: agent_pulse_tray::reading::ReadTracker,
+    pub auto_read_delay_ms: u64,
     pub history_more: bool,
     pub history_newer: bool,
     pub timeline_cursor: i64,
@@ -62,11 +61,7 @@ impl Shared {
         let unread = self.view.state.unread();
         rows.retain(|s| {
             !self.view.state.snapshot.source_archived(&s.source_id)
-                && match self.filter {
-                    0 => s.active(),
-                    1 => unread.iter().any(|e| e.key() == s.key()),
-                    _ => true,
-                }
+                && matches_list_filter(s, self.filter, unread.iter().any(|e| e.key() == s.key()))
         });
         rows.sort_by(|a, b| {
             let priority = |s: &Session| {
@@ -144,9 +139,7 @@ impl Shared {
     }
     pub fn initialize_history_expansion(&mut self) {
         self.expanded_events.clear();
-        self.visible_events.clear();
-        self.visible_elapsed.clear();
-        self.read_requested.clear();
+        self.reading.clear();
         let unread: BTreeSet<_> = self
             .view
             .state
@@ -174,21 +167,19 @@ impl Shared {
         )
     }
 
-    pub fn advance_read_visibility(&mut self, elapsed: std::time::Duration) -> Vec<String> {
-        let visible = std::mem::take(&mut self.visible_events);
-        let unread: BTreeSet<_> = self
+    pub fn observe_read_visibility(&mut self, visible: &BTreeSet<String>) -> Vec<String> {
+        let unread = self
             .view
             .state
             .unread()
             .into_iter()
             .map(|event| event.event_id)
             .collect();
-        advance_visible_reads(
+        self.reading.observe(
+            std::time::Instant::now(),
             visible,
             &unread,
-            &mut self.visible_elapsed,
-            &mut self.read_requested,
-            elapsed,
+            std::time::Duration::from_millis(self.auto_read_delay_ms),
         )
     }
 
@@ -266,33 +257,13 @@ fn merge_timeline(
     count
 }
 
-fn advance_visible_reads(
-    visible: BTreeSet<String>,
-    unread: &BTreeSet<String>,
-    elapsed_by_id: &mut std::collections::BTreeMap<String, std::time::Duration>,
-    requested: &mut BTreeSet<String>,
-    elapsed: std::time::Duration,
-) -> Vec<String> {
-    elapsed_by_id.retain(|id, _| unread.contains(id) && visible.contains(id));
-    let mut ready = Vec::new();
-    for id in visible {
-        if !unread.contains(&id) || requested.contains(&id) {
-            continue;
-        }
-        let accumulated = match elapsed_by_id.entry(id.clone()) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(std::time::Duration::ZERO);
-                continue;
-            }
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        };
-        *accumulated += elapsed;
-        if *accumulated >= std::time::Duration::from_millis(1500) {
-            requested.insert(id.clone());
-            ready.push(id);
-        }
+// “全部”指未归档会话；归档后的新提醒仍可从“需关注”处理，历史在Hub查询。
+fn matches_list_filter(session: &Session, filter: u8, has_unread: bool) -> bool {
+    match filter {
+        0 => session.active(),
+        1 => has_unread,
+        _ => !session.archived,
     }
-    ready
 }
 
 fn rank(s: &Session) -> u8 {
@@ -312,10 +283,13 @@ pub struct Surface {
     pub manage: bool,
     order: Vec<SessionKey>,
     order_filter: u8,
+    list_count: Option<usize>,
     detail_scroll: ScrollHandle,
     pending_anchor: Rc<RefCell<Option<(String, Pixels)>>>,
     pending_latest: bool,
     follow_latest: bool,
+    auto_read_input: Entity<InputState>,
+    auto_read_error: String,
     away_input: Entity<InputState>,
     away_custom: bool,
     away_error: String,
@@ -386,6 +360,20 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, t: Theme) ->
         .child(label.into())
 }
 impl Surface {
+    fn commit_auto_read(&mut self, cx: &mut Context<Self>) {
+        match agent_pulse_tray::settings::parse_auto_read_seconds(
+            self.auto_read_input.read(cx).value().as_str(),
+        ) {
+            Ok(ms) => {
+                self.auto_read_error.clear();
+                if ms != self.shared.borrow().auto_read_delay_ms {
+                    let _ = self.commands.try_send(Command::AutoReadDelay(ms));
+                }
+            }
+            Err(message) => self.auto_read_error = message.into(),
+        }
+        cx.notify();
+    }
     fn commit_away(&mut self, cx: &mut Context<Self>) {
         match agent_pulse_tray::markdown_body::custom_minutes(
             self.away_input.read(cx).value().as_str(),
@@ -480,6 +468,26 @@ impl Surface {
             })
             .detach();
         }
+        if kind == Kind::Detail {
+            cx.observe_window_activation(w, |this, w, _| {
+                if !w.is_window_active() {
+                    this.shared.borrow_mut().reading.reset_timing();
+                }
+            })
+            .detach();
+        }
+        let delay = shared.borrow().auto_read_delay_ms;
+        let auto_read_input = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("0.1–60 秒")
+                .default_value(agent_pulse_tray::settings::auto_read_seconds(delay))
+        });
+        cx.subscribe_in(&auto_read_input, w, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Blur) {
+                this.commit_auto_read(cx);
+            }
+        })
+        .detach();
         let minutes = shared.borrow().away_minutes;
         let away_input = cx.new(|cx| {
             InputState::new(w, cx)
@@ -500,6 +508,9 @@ impl Surface {
         .detach();
         if kind == Kind::Settings {
             cx.observe_window_activation(w, |this, w, cx| {
+                if !w.is_window_active() {
+                    this.commit_auto_read(cx);
+                }
                 if !w.is_window_active() && this.away_custom {
                     this.commit_away(cx);
                 }
@@ -507,6 +518,8 @@ impl Surface {
             .detach();
         }
         Self {
+            auto_read_input,
+            auto_read_error: String::new(),
             away_input,
             away_custom: !matches!(minutes, 0 | 5 | 10),
             away_error: String::new(),
@@ -520,6 +533,7 @@ impl Surface {
             manage: false,
             order: Vec::new(),
             order_filter: 0,
+            list_count: None,
             detail_scroll: ScrollHandle::new(),
             pending_anchor: Rc::default(),
             pending_latest: false,
@@ -558,6 +572,9 @@ impl Render for Surface {
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 let key = e.keystroke.key.as_str();
                 if key == "escape" {
+                    if s.kind == Kind::Settings {
+                        s.commit_auto_read(cx);
+                    }
                     if s.kind == Kind::Settings && s.away_custom {
                         s.commit_away(cx);
                     }
@@ -690,6 +707,10 @@ impl Render for Surface {
                 );
             }
             let rows = self.list_rows();
+            if self.list_count != Some(rows.len()) {
+                self.list_count = Some(rows.len());
+                let _ = sender.try_send(Command::ResizeList(rows.len()));
+            }
             let data = shared.borrow();
             let unread = data.view.state.unread();
             let mut list = div()
@@ -847,6 +868,15 @@ impl Render for Surface {
                         let _ = reset.try_send(Command::ResetFloat);
                     }),
                 )
+                .child(div().mt_3().child("自动已读等待时间（秒）"))
+                .child(div().id("auto-read-input-region").on_mouse_down_out(cx.listener(|this,_,w,_|w.focus(&this.focus))).child(Input::new(&self.auto_read_input)))
+                .child(div().flex().gap_2().child(button("auto-read-default","恢复默认 1.5 秒",t).on_click(cx.listener(|this,_,w,cx| {
+                    this.auto_read_error.clear();
+                    this.auto_read_input.update(cx,|input,cx|input.set_value("1.5",w,cx));
+                    let _=this.commands.try_send(Command::AutoReadDelay(1500));cx.notify();
+                }))))
+                .when(!self.auto_read_error.is_empty(),|d|d.child(div().text_color(rgb(t.red)).child(self.auto_read_error.clone())))
+                .child(div().text_color(rgb(t.muted)).child("0.1–60 秒，最多一位小数；离开输入框即保存。前台展开且标题完整可见时计时。"))
                 .child(div().mt_3().child("离开检测"))
                 .child(if minutes==0 {"离开检测已关闭".to_string()} else {format!("无真人输入 {minutes} 分钟后视为离开")})
                 .child(div().flex().gap_2()
@@ -1138,7 +1168,7 @@ impl Render for Surface {
                     if session.archived {
                         "恢复会话"
                     } else {
-                        "归档会话"
+                        "归档并全部已读"
                     },
                     "archived",
                     serde_json::json!(!session.archived),
@@ -1187,6 +1217,7 @@ impl Render for Surface {
         if data.loading {
             body = body.child(div().text_color(rgb(t.muted)).child("正在加载…"));
         }
+        let visible_frame = Rc::new(RefCell::new(BTreeSet::new()));
         let mut entries = Vec::new();
         let groups = agent_pulse_tray::model::activity_groups(&data.history);
         self.timeline_ids = groups
@@ -1255,7 +1286,7 @@ impl Render for Surface {
                     }),
                 );
             if expanded {
-                let tx = sender.clone();
+                let visible_frame = visible_frame.clone();
                 let id = event.event_id.clone();
                 // 标题完整可见才报告，避免边缘一闪而过也累计阅读时间。
                 let visible_title = canvas(
@@ -1269,7 +1300,7 @@ impl Render for Surface {
                         {
                             return;
                         }
-                        let _ = tx.try_send(Command::ReportVisible(id.clone()));
+                        visible_frame.borrow_mut().insert(id.clone());
                     },
                 )
                 .absolute()
@@ -1403,9 +1434,25 @@ impl Render for Surface {
             .as_ref()
             .and_then(|(id, _)| self.timeline_ids.iter().position(|e| e == id))
             .map(|i| i + 1);
+        let reading_shared = self.shared.clone();
+        let reading_sender = sender.clone();
         let position_probe = canvas(
             |_, _, _| (),
             move |_, _, w, _| {
+                // 所有标题已完成本帧绘制，统一确认可见集合，避免轮询漏掉单次上报。
+                let mut data = reading_shared.borrow_mut();
+                if w.is_window_active()
+                    && platform::readable(platform::handle(w))
+                    && agent_pulse_tray::desktop::status().0 == Some(false)
+                {
+                    let ready = data.observe_read_visibility(&visible_frame.borrow());
+                    if !ready.is_empty() {
+                        let _ = reading_sender.try_send(Command::Read(ready));
+                    }
+                } else {
+                    data.reading.reset_timing();
+                }
+                drop(data);
                 if let Some(index) = anchor_index
                     && let Some((_, within)) = anchor.borrow_mut().take()
                     && let Some(bounds) = scroll.bounds_for_item(index)
@@ -1518,9 +1565,32 @@ impl Render for Surface {
 
 #[cfg(test)]
 mod timeline_tests {
-    use super::{Shared, advance_visible_reads, merge_timeline, next_unread};
+    use super::{Shared, matches_list_filter, merge_timeline, next_unread};
     use agent_pulse_tray::model::Event;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn archived_history_is_hidden_but_new_unread_stays_actionable() {
+        use agent_pulse_tray::model::Session;
+        let mut session = Session {
+            state: "idle".into(),
+            ..Default::default()
+        };
+        assert!(matches_list_filter(&session, 0, false));
+        assert!(matches_list_filter(&session, 2, false));
+        session.archived = true;
+        for unread in [false, true] {
+            assert!(!matches_list_filter(&session, 0, unread));
+            assert!(!matches_list_filter(&session, 2, unread));
+        }
+        assert!(!matches_list_filter(&session, 1, false));
+        assert!(matches_list_filter(&session, 1, true));
+        session.archived = false;
+        session.state = "closed".into();
+        assert!(!matches_list_filter(&session, 0, false));
+        assert!(matches_list_filter(&session, 2, false));
+        assert!(matches_list_filter(&session, 1, true));
+    }
 
     fn event(id: &str) -> Event {
         Event {
@@ -1617,77 +1687,5 @@ mod timeline_tests {
             "new"
         );
         assert!(next_unread(events, None, None).is_none());
-    }
-
-    #[test]
-    fn visible_unread_requires_continuous_one_and_half_seconds() {
-        let unread = BTreeSet::from(["u".to_string()]);
-        let mut elapsed = std::collections::BTreeMap::new();
-        let mut requested = BTreeSet::new();
-        let tick = std::time::Duration::from_millis(1500);
-        assert!(
-            advance_visible_reads(
-                BTreeSet::from(["u".to_string()]),
-                &unread,
-                &mut elapsed,
-                &mut requested,
-                tick,
-            )
-            .is_empty()
-        );
-        assert!(
-            advance_visible_reads(
-                BTreeSet::from(["u".to_string()]),
-                &unread,
-                &mut elapsed,
-                &mut requested,
-                std::time::Duration::from_millis(1000)
-            )
-            .is_empty()
-        );
-        assert!(
-            advance_visible_reads(BTreeSet::new(), &unread, &mut elapsed, &mut requested, tick,)
-                .is_empty()
-        );
-        assert!(
-            advance_visible_reads(
-                BTreeSet::from(["u".to_string()]),
-                &unread,
-                &mut elapsed,
-                &mut requested,
-                tick
-            )
-            .is_empty()
-        );
-        assert!(
-            advance_visible_reads(
-                BTreeSet::from(["u".to_string()]),
-                &unread,
-                &mut elapsed,
-                &mut requested,
-                std::time::Duration::from_millis(1499)
-            )
-            .is_empty()
-        );
-        assert_eq!(
-            advance_visible_reads(
-                BTreeSet::from(["u".to_string()]),
-                &unread,
-                &mut elapsed,
-                &mut requested,
-                std::time::Duration::from_millis(1),
-            ),
-            vec!["u".to_string()],
-        );
-        assert!(
-            advance_visible_reads(
-                BTreeSet::from(["u".to_string()]),
-                &unread,
-                &mut elapsed,
-                &mut requested,
-                std::time::Duration::from_secs(1),
-            )
-            .is_empty()
-        );
     }
 }

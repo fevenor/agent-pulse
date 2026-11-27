@@ -137,3 +137,15 @@ uv run --offline --no-project python tests/e2e/relay_containers.py \
 ```
 
 先按 [镜像说明](../../docs/images.md) 构建。需要 Linux Docker；测试只创建随机名称的容器和卷，使用回环端口、宿主网络及临时测试令牌。覆盖未鉴权拒绝、离线 503、离线持久化、重复投递、Relay/Hub 强制终止后的恢复、反向查询、页面与已读。结束后移除自身容器和卷。`--arch arm64` 需要 arm64 主机或已注册的 QEMU；模拟运行不等于真机验收。
+
+## DSH目标模式
+
+先构建当前Linux Hub/Bridge并放在bin/，使用已安装DSH的主机运行。提供专用目录、已授权模型路由的overlay、headless profile的package.json；脚本只抽取模型路由和默认模型，不复制日常插件配置。需要账号时显式提供凭据文件，副本只保存在权限受限的临时目录。源码、原始输出和凭据都不应传入公开仓库。
+
+示例：
+
+    uv run --offline --no-project --with pyyaml python tests/e2e/dsh_goal_native.py --directory /tmp/pulse-goal-test --dsh /已安装目录/dsh --provider-overlay /私有路径/model-overlay.yml --profile-package /私有路径/headless/package.json --run-model
+
+脚本通过Volta运行Node（默认24.14.1，可用--node和--volta指定已验证版本），仅使用当前已授权模型；产生真实模型请求和两个并行子代理，其中一个运行sleep 35。验证第一份主轮次结果在子任务仍执行时同时有效未读且running，Goal最终完成后idle，仅一个主会话。额外--exercise-lifecycle会由测试辅助插件调用宿主公开pause/resume/block/disarm/complete接口，确认状态变化保留结果未读；不把辅助完成等同模型自主判断。--verify-only可复核已保存证据而不再次调用模型。
+
+自动检查使用200秒上限、最多3个Goal续轮和受限输出；无手机渠道、不修改日常服务或profile，不用模拟事件替代真实子任务。Windows本机未安装DSH时应连接实际Linux宿主测试。

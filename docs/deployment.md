@@ -38,6 +38,12 @@ docker run -d --name agent-pulse-hub --restart unless-stopped \
 
 Bridge每次启动检查一次；setup/手工同步默认最小间隔300秒，`--force-sync`可立即检查，失败使用可信本地副本。运行中及重连不检查，紧急更新需手工同步或重启。包更新与hook文件同步提交；宿主是否立即加载按其规则确认，不主动终止Agent。ZCode Server仍使用旧配置时，可先仅断开并重连桌面连接（远端任务继续运行），再核对真实事件；不把installed当作已加载。
 
+## DSH目标模式事件升级
+
+启用DSH0.1.4前，先更新Hub、实际接入该DSH的Bridge及其配置的Relay，以识别session_state及session.observed并保障中继切换；只换适配包会被旧严格校验端拒绝。未接入DSH的Bridge和Tray无需因此升级。保留现行数据库、来源、公钥及已读，部署顺序和事件语义见[目标状态设计](dsh-goal-state-assessment.md)，不要把未发布源码包当作现有Release附件。
+
+DSH既有进程须实际加载新插件，以runtime/dsh.json及Hub上报的running版本核对，不能只看installed或插件管理页的新路径。宿主支持热重载时，先确认没有在途主任务、子任务或仍启用的目标，再通过宿主插件管理接口重载本插件；其他插件和会话保持。
+
 ## 发布维护者：自定义适配包或准备 RC 镜像
 
 普通使用者可跳过本节。Hub 正式 RC 镜像由发布者使用一套长期保管的私钥，随 RC 一并构建签名仓库；私钥不进入 Git、镜像或客户端。自建包与正式发布步骤见[适配包发布说明](adapters.md#发布者构建与签名)。

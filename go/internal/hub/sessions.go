@@ -49,7 +49,7 @@ type TimelinePage struct {
 }
 
 // 只隐藏无正文且仅表达运行的记录；工具错误及其他有意义的标题仍可见。
-const importantEvents = ` AND NOT (trim(COALESCE(json_extract(e.payload,'$.body'),''),' ' || char(9) || char(10) || char(13))='' AND (
+const importantEvents = ` AND json_extract(e.payload,'$.kind')<>'session.observed' AND NOT (trim(COALESCE(json_extract(e.payload,'$.body'),''),' ' || char(9) || char(10) || char(13))='' AND (
  json_extract(e.payload,'$.kind') IN ('session.started','session.resumed') OR
  (json_extract(e.payload,'$.kind')='activity.observed' AND json_extract(e.payload,'$.title')=json_extract(e.payload,'$.agent') || ' · 正在运行')))`
 
@@ -148,6 +148,15 @@ func (h *Hub) ManageSession(ctx context.Context, req protocol.SessionChange) err
 			}
 		}
 	}
+	// 归档与全部已有事件已读同一事务提交，不能只处理客户端当前加载的一页。
+	if req.Archived != nil && *req.Archived {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO reads(event_id,read_at)
+SELECT event_id,? FROM events WHERE source_id=? AND agent=? AND session_id=?
+AND NOT EXISTS(SELECT 1 FROM reads WHERE reads.event_id=events.event_id)`,
+			timestamp(time.Now()), req.SourceID, req.Agent, req.SessionID); err != nil {
+			return err
+		}
+	}
 	if req.OverrideState != nil {
 		at := ""
 		if *req.OverrideState != "" {
@@ -171,7 +180,55 @@ func (h *Hub) ManageSession(ctx context.Context, req protocol.SessionChange) err
 	return err
 }
 
+// 批量只开放归档；单会话事务和并发校验复用既有管理入口。
+type archiveTarget struct {
+	protocol.SessionKey
+	LastEventID       string `json:"last_event_id"`
+	ManagementVersion int64  `json:"management_version"`
+}
+type archiveResult struct {
+	protocol.SessionKey
+	Status int    `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
+
 func (h *Hub) sessionRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/v1/sessions/archive", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Sessions []archiveTarget `json:"sessions"`
+		}
+		if !transport.Decode(w, r, &req) {
+			return
+		}
+		if len(req.Sessions) < 1 || len(req.Sessions) > 100 {
+			transport.Error(w, 400, "每批请选择 1 至 100 个会话")
+			return
+		}
+		seen := map[protocol.SessionKey]bool{}
+		for _, item := range req.Sessions {
+			if item.SourceID == "" || item.Agent == "" || item.SessionID == "" || item.LastEventID == "" || item.ManagementVersion < 0 || seen[item.SessionKey] {
+				transport.Error(w, 400, "会话参数不完整或重复")
+				return
+			}
+			seen[item.SessionKey] = true
+		}
+		results := make([]archiveResult, 0, len(req.Sessions))
+		archived := true
+		for _, item := range req.Sessions {
+			err := h.ManageSession(r.Context(), protocol.SessionChange{SessionKey: item.SessionKey, LastEventID: item.LastEventID, ManagementVersion: item.ManagementVersion, Archived: &archived})
+			result := archiveResult{SessionKey: item.SessionKey, Status: 200}
+			switch {
+			case errors.Is(err, ErrSessionChanged):
+				result.Status, result.Error = 409, "会话已变化，请核对后重试"
+			case errors.Is(err, sql.ErrNoRows):
+				result.Status, result.Error = 404, "会话不存在"
+			case err != nil:
+				result.Status, result.Error = 503, "归档未确认，请刷新后核对"
+			}
+			results = append(results, result)
+		}
+		transport.JSON(w, 200, map[string]any{"results": results})
+	})
 	mux.HandleFunc("POST /api/v1/sessions/manage", func(w http.ResponseWriter, r *http.Request) {
 		var req protocol.SessionChange
 		if !transport.Decode(w, r, &req) {

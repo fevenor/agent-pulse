@@ -27,6 +27,8 @@ type item struct {
 type Bridge struct {
 	mu                 sync.Mutex
 	config             config.Bridge
+	relayURL           string
+	relayToken         string
 	queue              []*item
 	byID               map[string]*item
 	bytes              int
@@ -49,7 +51,7 @@ type Bridge struct {
 
 func New(c config.Bridge) *Bridge {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Bridge{connectionChanges: make(chan struct{}, 1), config: c, byID: map[string]*item{}, wake: make(chan struct{}, 1), collectorID: protocol.NewID(), observationContext: ctx, cancelObservations: cancel, observations: map[string]*observation{}, identities: map[string]*pendingIdentity{}, completedTurns: map[string]completedTurn{}}
+	return &Bridge{connectionChanges: make(chan struct{}, 1), config: c, relayURL: c.RelayURL, relayToken: c.RelayToken, byID: map[string]*item{}, wake: make(chan struct{}, 1), collectorID: protocol.NewID(), observationContext: ctx, cancelObservations: cancel, observations: map[string]*observation{}, identities: map[string]*pendingIdentity{}, completedTurns: map[string]completedTurn{}}
 }
 
 func (b *Bridge) Handler() http.Handler {
@@ -212,6 +214,13 @@ func (b *Bridge) enqueueWithCollectorLocked(e protocol.Event, collector, turn st
 	return 202, false
 }
 
+// SetRelay 只更新上游目标，既有队列、来源和本机采集进程保持不变。
+func (b *Bridge) SetRelay(url, token string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.relayURL, b.relayToken = url, token
+}
+
 func (b *Bridge) Run(ctx context.Context) {
 	defer b.stopObservations()
 	retry := time.Second
@@ -222,8 +231,11 @@ func (b *Bridge) Run(ctx context.Context) {
 			retry = time.Second
 			continue
 		}
-		if b.config.RelayURL != "" && ctx.Err() == nil {
-			err = b.runStream(ctx, b.config.RelayURL, b.config.RelayToken, true)
+		b.mu.Lock()
+		relayURL, relayToken := b.relayURL, b.relayToken
+		b.mu.Unlock()
+		if relayURL != "" && ctx.Err() == nil {
+			err = b.runStream(ctx, relayURL, relayToken, true)
 			if err == nil {
 				retry = time.Second
 				continue

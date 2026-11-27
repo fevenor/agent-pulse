@@ -308,3 +308,77 @@ func TestDispatchWaitsForShortCommitNotSyncDownloads(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRunFinishesOfflineStartupOnceThenStopsChecking(t *testing.T) {
+	repo, _, key, _ := repositoryFixture(t)
+	var online atomic.Bool
+	var checks atomic.Int32
+	var successful atomic.Int32
+	reports := make(chan struct{}, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/adapters/index" {
+			checks.Add(1)
+			if !online.Load() {
+				w.WriteHeader(503)
+				return
+			}
+			successful.Add(1)
+			http.ServeFile(w, r, filepath.Join(repo, "index.json"))
+			return
+		}
+		if r.URL.Path == "/api/v1/adapters/status" {
+			select {
+			case reports <- struct{}{}:
+			default:
+			}
+		}
+		w.Write([]byte("{}"))
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "bridge.yaml")
+	c := config.Bridge{SourceID: "offline-run", HubURL: server.URL, Adapters: config.AdapterUpdates{Directory: t.TempDir(), PublicKey: key}}
+	if err := writeSetupConfig(path, c, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.LoadBridge(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded.Adapters.PublicKey = key
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	reconnect := make(chan struct{}, 2)
+	go func() { Run(ctx, loaded, path, reconnect); close(done) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-reports:
+	case <-time.After(3 * time.Second):
+		t.Fatal("未报告离线启动")
+	}
+	if checks.Load() != 1 {
+		t.Fatal("首次启动应尝试检查", checks.Load())
+	}
+	online.Store(true)
+	deadline := time.Now().Add(12 * time.Second)
+	for successful.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if successful.Load() != 1 {
+		t.Fatal("恢复后未完成启动检查")
+	}
+	select {
+	case <-reports:
+	case <-time.After(3 * time.Second):
+		t.Fatal("未报告恢复结果")
+	}
+	before := checks.Load()
+	reconnect <- struct{}{}
+	select {
+	case <-reports:
+	case <-time.After(3 * time.Second):
+		t.Fatal("重连未报告状态")
+	}
+	if checks.Load() != before {
+		t.Fatal("启动成功后重连不得再次检查索引")
+	}
+}

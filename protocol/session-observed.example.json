@@ -1,0 +1,13 @@
+{
+  "event_id": "example-goal-paused",
+  "source_id": "my-linux",
+  "agent": "dsh",
+  "session_id": "example-main-session",
+  "kind": "session.observed",
+  "occurred_at": "2026-11-27T00:00:00Z",
+  "title": "目标状态已更新",
+  "body": "",
+  "scope": "main",
+  "session_state": "idle",
+  "based_on_event_id": "example-goal-stage"
+}

@@ -36,8 +36,8 @@ func TestSessionManagementPreservesFactsAndRejectsStaleChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Sessions[0].Title != "真实会话标题" || s.Sessions[0].State != "waiting" || s.Sessions[0].OverrideState != "closed" || !s.Sessions[0].Archived || s.Unread[0].Read || s.Unread[0].Valid {
-		t.Fatal("人工修正不得覆盖来源事实或清除未读", s)
+	if s.Sessions[0].Title != "真实会话标题" || s.Sessions[0].State != "waiting" || s.Sessions[0].OverrideState != "closed" || !s.Sessions[0].Archived || len(s.Unread) != 0 {
+		t.Fatal("归档应清除未读且保留来源事实", s)
 	}
 	old := testEvent("old", "activity.observed", 1)
 	if _, err = h.Accept(ctx, old); err != nil {

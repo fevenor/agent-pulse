@@ -122,3 +122,30 @@ func TestResolveRejectsDamagedTrustCache(t *testing.T) {
 		}
 	}
 }
+
+func TestCachedStartsWithoutNetworkAndRefreshDoesNotMistakeFallbackForRecovery(t *testing.T) {
+	c := config.Bridge{HubURL: "http://127.0.0.1:1", SourceID: "offline"}
+	path := filepath.Join(t.TempDir(), "bridge.yaml")
+	saved := Settings{RelayURL: "http://127.0.0.1:18701", RelayToken: "isolated"}
+	if err := writeCache(path+".hub-client.json", cache{HubURL: c.HubURL, SourceID: c.SourceID, Settings: saved}); err != nil {
+		t.Fatal(err)
+	}
+	cached, err := Cached(c, path)
+	if err != nil || cached.RelayURL != saved.RelayURL {
+		t.Fatal("离线缓存应直接可用", cached, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err = Refresh(ctx, c, path); err == nil {
+		t.Fatal("远程失败不能用缓存伪装恢复成功")
+	}
+	resolved, err := Resolve(ctx, c, path)
+	if err != nil || resolved.RelayURL != saved.RelayURL {
+		t.Fatal("交互调用仍支持可信缓存回退", err)
+	}
+	c.SourceID = "another"
+	changed, err := Cached(c, path)
+	if err != nil || changed.RelayURL != "" {
+		t.Fatal("不能跨来源复用缓存", err)
+	}
+}

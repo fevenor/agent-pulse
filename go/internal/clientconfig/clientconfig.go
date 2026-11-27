@@ -35,6 +35,30 @@ type cache struct {
 // Resolve 只直接连接 Hub；首次信任发布公钥成功后固定到配置旁的本地缓存。
 // 手工 relay 配置优先，Hub 暂时不可达时可使用同一 Hub 和主机指纹的缓存。
 func Resolve(ctx context.Context, c config.Bridge, configPath string) (config.Bridge, error) {
+	return resolve(ctx, c, configPath, true)
+}
+
+// Cached 只读取同一 Hub 和来源的可信缓存，离线启动不等待远程请求。
+func Cached(c config.Bridge, configPath string) (config.Bridge, error) {
+	if strings.TrimSpace(configPath) == "" {
+		return c, errors.New("Hub 客户端配置缓存需要 Bridge 配置路径")
+	}
+	value, err := readCache(configPath+".hub-client.json", c.HubURL, c.SourceID)
+	if os.IsNotExist(err) || errors.Is(err, errCacheIdentity) {
+		return c, nil
+	}
+	if err != nil {
+		return c, fmt.Errorf("本地 Hub 信任缓存不可用；未重新建立首次信任，请核实缓存：%w", err)
+	}
+	return apply(c, value.Settings), nil
+}
+
+// Refresh 的成功表示已核对远端；不能用缓存回退误判网络恢复。
+func Refresh(ctx context.Context, c config.Bridge, configPath string) (config.Bridge, error) {
+	return resolve(ctx, c, configPath, false)
+}
+
+func resolve(ctx context.Context, c config.Bridge, configPath string, allowCached bool) (config.Bridge, error) {
 	if strings.TrimSpace(configPath) == "" {
 		return c, errors.New("Hub 客户端配置缓存需要 Bridge 配置路径")
 	}
@@ -46,7 +70,7 @@ func Resolve(ctx context.Context, c config.Bridge, configPath string) (config.Br
 	var remote Settings
 	_, requestErr := transport.Request(ctx, transport.Client(5*time.Second), c.HubURL, c.Token, http.MethodGet, "/api/v1/client-config", nil, &remote)
 	if requestErr != nil {
-		if cacheErr == nil {
+		if cacheErr == nil && allowCached {
 			return apply(c, cached.Settings), nil
 		}
 		return c, fmt.Errorf("无法直连 Hub 读取客户端配置：%w", requestErr)

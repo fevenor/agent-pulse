@@ -55,7 +55,7 @@ const config = { source_id: "host-a", bridge_address: `unix:${socket}` };
 function fixture(t, id) {
   const ctx = fakeCtx(), session = main(id), agent = { id, session };
   apply(ctx, config);
-  t.after(() => ctx.effects.forEach((dispose) => dispose()));
+  t.after(() => Promise.all(ctx.effects.map((dispose) => dispose())));
   return { ctx, session, agent, on: (name) => ctx.listeners.get(name)[0] };
 }
 
@@ -69,7 +69,7 @@ test("config 无效时不注册监听器", () => {
 test("waterfall prepend 先观察，原样返回答案；真实结束后报告恢复", async (t) => {
   const ctx = fakeCtx(), id = "waterfall", session = main(id);
   ctx.on("user-questions/request", async () => ({ answers: [{ id: "q1", selected: ["ok"] }] }));
-  apply(ctx, config); t.after(() => ctx.effects.forEach((dispose) => dispose()));
+  apply(ctx, config); t.after(() => Promise.all(ctx.effects.map((dispose) => dispose())));
   const chain = ctx.listeners.get("user-questions/request");
   const dispatch = (i, req) => chain[i](req, () => dispatch(i + 1, req));
   const answer = await dispatch(0, { agent: { id, session }, questions: [{ id: "q1", question: "继续吗？", options: [{ label: "ok" }] }] });
@@ -174,4 +174,80 @@ test("持久事件、最终正文、工具名、重复归档和子代理过滤",
   assert.equal(events[1].body, "工具 bash 失败：exit 1"); assert.equal(events[2].body, "最终回答");
   assert.notEqual(events[3].event_id, events[5].event_id);
   assert.equal(received.some((e) => e.session_id === child.id || e.session_id === "unknown"), false);
+});
+
+
+function goalFixture(t,id) {
+ const ctx=fakeCtx(),session=main(id),agent={id,session,status:"running"};
+ const live=new Map([[id,agent]]);let goal={id:"goal-a",revision:1,phase:"active",activation:"armed"};
+ ctx.get=name=>name==="sessionTitle"?{get:()=>({title:"目标会话"})}:name==="agents"?{get:id=>live.get(id)}:name==="goals"?{get:()=>{if(goal instanceof Error)throw goal;return goal;}}:undefined;
+ apply(ctx,config);t.after(()=>Promise.all(ctx.effects.map(dispose=>dispose())));
+ const on=name=>ctx.listeners.get(name)[0];
+ return {ctx,session,agent,live,on,setGoal:value=>{goal=value;},phase:async(phase,activation="disarmed")=>{goal={...goal,revision:goal.revision+1,phase,activation};on("goal/changed")({agent});on("goal/activation-changed")({sessionId:id});await Promise.resolve();}};
+}
+
+test("目标继续时立即递交阶段结果，子代理内容不进入主会话",async t=>{
+ const id="goal-progress",{session,agent,on}=goalFixture(t,id);
+ on("session/event")(session,ev("turn/start",1,{turn:1}));
+ on("session/event")({id:"child",header:{origin:"subagent",delegationDepth:1}},ev("turn/end",2,{turn:1,reason:{kind:"completed"}}));
+ on("session/event")(session,ev("assistant/message",2,{turn:1,step:1,message:{content:[{type:"text",text:"第一部分已检查，其他任务继续"}]}}));
+ on("session/event")(session,ev("turn/end",3,{turn:1,reason:{kind:"completed"}}));
+ agent.status="idle";on("agent/status")({agent,status:"idle"});
+ let events=await until(id,2);assert.deepEqual(events.map(e=>e.kind),["session.started","turn.completed"]);
+ assert.equal(events[1].session_state,"running");assert.match(events[1].body,/第一部分/);
+ on("session/event")(session,ev("session/title",4,{title:"屏障"}));events=await until(id,3);assert.equal(events[2].kind,"session.renamed");
+ assert.equal(received.some(e=>e.session_id==="child"),false);
+});
+
+test("目标暂停恢复阻塞和完成只更新状态，不重复结果或清除等待",async t=>{
+ const id="goal-phases",f=goalFixture(t,id);const {session,agent,on}=f;
+ on("session/event")(session,ev("turn/start",1,{turn:1}));on("session/event")(session,ev("turn/end",2,{turn:1,reason:{kind:"completed"}}));agent.status="idle";
+ await until(id,2);await f.phase("paused");let events=await until(id,3);
+ assert.equal(events[2].session_state,"idle");assert.equal(events[2].based_on_event_id,events[1].event_id);
+ await f.phase("active","armed");events=await until(id,4);assert.equal(events[3].session_state,"running");
+ await f.phase("blocked");events=await until(id,5);assert.equal(events[4].session_state,"waiting");
+ await f.phase("complete");events=await until(id,6);assert.equal(events[5].session_state,"idle");
+ assert.equal(events.filter(e=>e.kind==="turn.completed").length,1);
+ for(let i=2;i<events.length;i++){assert.equal(events[i].kind,"session.observed");assert.equal(events[i].based_on_event_id,events[i-1].event_id);}
+});
+
+test("运行中变更目标和未决批准不会被目标观察提前结束或恢复",async t=>{
+ const id="goal-wait",f=goalFixture(t,id);const {session,agent,on}=f;
+ on("session/event")(session,ev("turn/start",1,{turn:1}));await f.phase("paused");
+ const answer=pending();const waiting=on("approval/request")({agent,callId:"goal-call",toolName:"bash"},()=>answer.promise);
+ agent.status="idle";await f.phase("active","armed");on("session/event")(session,ev("session/title",2,{title:"仍等待"}));
+ const events=await until(id,3);assert.deepEqual(events.map(e=>e.kind),["session.started","approval.required","session.renamed"]);
+ answer.resolve("ok");await waiting;assert.equal((await until(id,4))[3].kind,"activity.observed");
+});
+
+test("失败和限制不被active目标覆盖，代理释放后不复活",async t=>{
+ for(const reason of ["error","aborted","max-tokens"]){
+  const id="goal-terminal-"+reason,f=goalFixture(t,id),{session,agent,on}=f;
+  on("session/event")(session,ev("turn/start",1,{turn:1}));on("session/event")(session,ev("turn/end",2,{turn:1,reason:{kind:reason}}));agent.status="idle";
+  await f.phase("active","armed");on("session/event")(session,ev("session/title",3,{title:"终态屏障"}));const events=await until(id,3);
+  assert.equal(events[1].session_state,undefined);assert.equal(events[2].kind,"session.renamed");
+ }
+ const id="goal-disposed",f=goalFixture(t,id),{session,agent,on}=f;
+ on("session/event")(session,ev("turn/start",1,{turn:1}));on("session/event")(session,ev("turn/end",2,{turn:1,reason:{kind:"completed"}}));agent.status="idle";
+ on("goal/changed")({agent});f.live.delete(id);on("agent/disposed")({agent});await Promise.resolve();
+ const events=await until(id,3);assert.equal(events[2].session_state,"unknown");
+ const nextSession=main(id),nextAgent={id,session:nextSession,status:"running"};f.live.set(id,nextAgent);on("agent/created")({agent:nextAgent});
+ on("session/event")(nextSession,ev("turn/start",4,{turn:2}));on("goal/changed")({agent});await Promise.resolve();
+ on("session/event")(nextSession,ev("session/title",5,{title:"新实例屏障"}));assert.equal((await until(id,5))[4].kind,"session.renamed");
+});
+
+test("目标读取故障保持结果通知但状态降为未知，不依据旧active恢复",async t=>{
+ const id="goal-read-failure",f=goalFixture(t,id),{session,agent,on}=f;
+ on("session/event")(session,ev("turn/start",1,{turn:1}));f.setGoal(new Error("状态不可读"));
+ on("session/event")(session,ev("turn/end",2,{turn:1,reason:{kind:"completed"}}));agent.status="idle";on("agent/status")({agent,status:"idle"});
+ const events=await until(id,3);assert.equal(events[1].kind,"turn.completed");assert.equal(events[1].session_state,undefined);assert.equal(events[2].session_state,"unknown");
+});
+
+
+test("插件卸载有界排空目标未知状态，保留结果并停止后续观察",async t=>{
+ const id="goal-unload",{ctx,session,agent,on}=goalFixture(t,id);
+ on("session/event")(session,ev("turn/start",1,{turn:1}));on("session/event")(session,ev("turn/end",2,{turn:1,reason:{kind:"completed"}}));agent.status="idle";
+ await Promise.all(ctx.effects.splice(0).map(dispose=>dispose()));
+ const events=await until(id,3);assert.equal(events[1].kind,"turn.completed");assert.equal(events[2].kind,"session.observed");assert.equal(events[2].session_state,"unknown");assert.equal(events[2].based_on_event_id,events[1].event_id);
+ on("goal/changed")({agent});await Promise.resolve();assert.equal(received.filter(e=>e.session_id===id).length,3);
 });

@@ -15,5 +15,9 @@ hub_url: "http://127.0.0.1:18700"
 # 应用在当前 Windows 登录会话中仅允许运行一个实例。
 # state_file: "data/tray-state.json"
 
+# 自动已读等待时间：默认 1500 毫秒，可在设置页以秒修改并立即生效。
+# 允许 100–60000 毫秒，按 100 毫秒递增；只在前台展开且标题完整可见时计时。
+# auto_read_delay_ms: 1500
+
 # 默认只需填写 Hub 地址。需要采集本机 Agent 时，在 Tray 设置页运行配置向导；
 # 向导生成的 Bridge 配置和稳定主机标识保存在 data/bridge.yaml。

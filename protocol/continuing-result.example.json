@@ -1,0 +1,13 @@
+{
+  "event_id": "example-goal-stage",
+  "source_id": "my-linux",
+  "agent": "dsh",
+  "session_id": "example-main-session",
+  "kind": "turn.completed",
+  "occurred_at": "2026-11-27T00:00:00Z",
+  "title": "本轮处理完成",
+  "body": "第一阶段已完成，目标仍在继续执行。",
+  "scope": "main",
+  "sequence": 10,
+  "session_state": "running"
+}

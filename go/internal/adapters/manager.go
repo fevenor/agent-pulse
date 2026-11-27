@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"agent-pulse/internal/clientconfig"
 	"agent-pulse/internal/config"
 	"agent-pulse/internal/transport"
 )
@@ -533,12 +534,11 @@ func Run(ctx context.Context, c config.Bridge, path string, reconnect <-chan str
 	if c.Adapters.Directory == "" {
 		return
 	}
+	original := c
 	var lastErr error
-	selected, selectionErr := currentAdapterSelection(c, path)
-	lastErr = selectionErr
-	if selectionErr == nil {
-		lastErr = Sync(ctx, selected, path)
-	}
+	startupPending := true
+	startupRetry := 5 * time.Second
+	startupNext := time.Time{}
 	lastSent := time.Time{}
 	lastReport := ""
 	nextReport := time.Time{}
@@ -546,6 +546,24 @@ func Run(ctx context.Context, c config.Bridge, path string, reconnect <-chan str
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
+		// 仅补完本次启动未成功的检查；完成后重连只重报状态，不再轮询索引。
+		if startupPending && !time.Now().Before(startupNext) {
+			c, lastErr = clientconfig.Cached(original, path)
+			if lastErr == nil {
+				var selected config.Bridge
+				selected, lastErr = currentAdapterSelection(c, path)
+				if lastErr == nil {
+					lastErr = Sync(ctx, selected, path)
+				}
+			}
+			startupPending = lastErr != nil
+			startupNext = time.Now().Add(startupRetry)
+			startupRetry = min(startupRetry*2, time.Minute)
+		}
+		// 共享配置发现可能晚于首轮索引检查，状态报告仍应采用新发现的中继。
+		if latest, err := clientconfig.Cached(original, path); err == nil {
+			c = latest
+		}
 		report := ReportState(c, lastErr)
 		report.UpdatedAt = time.Time{}
 		raw, _ := json.Marshal(report)

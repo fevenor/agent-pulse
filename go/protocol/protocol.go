@@ -52,6 +52,9 @@ type Event struct {
 	Sequence     int64     `json:"sequence,omitempty"`
 	Historical   bool      `json:"historical,omitempty"`
 	SessionTitle string    `json:"session_title,omitempty"`
+	// 结果可声明会话仍在运行；状态观察引用最后生效事件，防止迟到观察覆盖新轮次。
+	SessionState   string `json:"session_state,omitempty"`
+	BasedOnEventID string `json:"based_on_event_id,omitempty"`
 }
 
 // LocalEvent 只在本机 Bridge 入口使用，进程信息不会转发到 Hub/Relay 或出现在界面。
@@ -96,6 +99,28 @@ func (e Event) Validate() error {
 	if strings.TrimSpace(e.Title) == "" || len(e.Title) > 1024 || len(e.Body) > 32<<10 || len(e.Project) > 1024 {
 		return fmt.Errorf("title 必填且最长 1024 字节，body 最长 32768 字节，project 最长 1024 字节")
 	}
+	switch e.Kind {
+	case "session.observed":
+		switch e.SessionState {
+		case "running", "idle", "waiting", "unknown":
+		default:
+			return fmt.Errorf("状态观察必须提供有效的session_state")
+		}
+		if strings.TrimSpace(e.BasedOnEventID) == "" || len(e.BasedOnEventID) > 256 || strings.ContainsAny(e.BasedOnEventID, "\x00\r\n") || e.BasedOnEventID == e.EventID || e.Sequence != 0 {
+			return fmt.Errorf("状态观察须引用最后生效事件且不占用原生序号")
+		}
+	case "turn.completed":
+		if e.SessionState != "" && e.SessionState != "running" {
+			return fmt.Errorf("完成事件只允许声明继续运行")
+		}
+		if e.BasedOnEventID != "" {
+			return fmt.Errorf("非状态观察不得引用生效事件")
+		}
+	default:
+		if e.SessionState != "" || e.BasedOnEventID != "" {
+			return fmt.Errorf("该事件不允许指定会话状态")
+		}
+	}
 	if _, ok := states[e.Kind]; !ok && e.Kind != "tool.failed" {
 		return fmt.Errorf("不支持的 kind")
 	}
@@ -103,12 +128,17 @@ func (e Event) Validate() error {
 }
 
 var states = map[string]string{
-	"session.renamed": "", "session.started": "running", "session.resumed": "running", "activity.observed": "running",
+	"session.renamed": "", "session.observed": "", "session.started": "running", "session.resumed": "running", "activity.observed": "running",
 	"turn.completed": "idle", "task.completed": "idle", "input.required": "waiting", "approval.required": "waiting",
 	"run.failed": "failed", "run.interrupted": "interrupted", "session.closed": "closed", "observation.lost": "unknown",
 }
 
-func (e Event) State() string { return states[e.Kind] }
+func (e Event) State() string {
+	if e.Kind == "session.observed" || e.Kind == "turn.completed" && e.SessionState == "running" {
+		return e.SessionState
+	}
+	return states[e.Kind]
+}
 func (e Event) Notifies() bool {
 	switch e.Kind {
 	case "turn.completed", "task.completed", "input.required", "approval.required", "run.failed", "run.interrupted":

@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { applyDelta, decodeSync, fillBodies, type Delta } from "./sync";
 import { displaySessionTitle, api, setToken, socketProtocols, type Device, type Event, type Host, type HostInfo, type Push, type Session, type Snapshot } from "./api";
 
+import { archiveBatches, sessionKey, sessionTarget, type ArchiveResult } from "./sessions";
+const selectedSessions=ref(new Map<string,Session>()),sessionErrors=ref(new Map<string,string>());
+const managing=ref(false),managementMessage=ref("");
 const snapshot = ref<Snapshot>({ run_id: "", version: 0, sessions: [], unread: [], devices: [] });
 const hosts = ref<Host[]>([]), pushes = ref<Push[]>([]), history = ref<Event[]>([]), hostList = ref<HostInfo[]>([]);
 const tab = ref("会话"), filter = ref(""), stateFilter = ref(""), archiveFilter = ref("");
@@ -24,6 +27,39 @@ const sessions = computed(() => snapshot.value.sessions.filter(s =>
   (!archiveFilter.value || Boolean(s.archived) === (archiveFilter.value === "archived")) &&
   searching([displayTitle(s),s.alias ?? "",s.project ?? "",s.source_id,sourceName(s.source_id),sourceEnvironment(s.source_id),s.agent])
 ).sort((a,b)=>b.updated_at.localeCompare(a.updated_at)));
+const selectableSessions=computed(()=>sessions.value.filter(s=>!s.archived));
+const allSelected=computed(()=>selectableSessions.value.length>0&&selectableSessions.value.every(s=>selectedSessions.value.has(sessionKey(s))));
+const partlySelected=computed(()=>!allSelected.value&&selectableSessions.value.some(s=>selectedSessions.value.has(sessionKey(s))));
+watch([filter,stateFilter,archiveFilter,tab],()=>{selectedSessions.value.clear();sessionErrors.value.clear();});
+watch(()=>snapshot.value.sessions,(rows)=>{const keys=new Set(rows.map(sessionKey));for(const key of selectedSessions.value.keys()){if(!keys.has(key))selectedSessions.value.delete(key);else if(sessionErrors.value.has(key)){const current=rows.find(s=>sessionKey(s)===key);if(current)selectedSessions.value.set(key,{...current});}}});
+function toggleSession(session:Session){const key=sessionKey(session);if(!selectedSessions.value.delete(key))selectedSessions.value.set(key,{...session});sessionErrors.value.delete(key);}
+function toggleAllSessions(){if(allSelected.value){selectedSessions.value.clear();return;}selectedSessions.value=new Map(selectableSessions.value.map(s=>[sessionKey(s),{...s}]));}
+async function archiveSessions(rows:Session[]){
+ if(managing.value||!rows.length)return;
+ const active=rows.filter(s=>["running","waiting"].includes(effectiveState(s))).length;
+ if(!window.confirm(`归档所选的 ${rows.length} 个会话，并将其中全部已有事件标记为已读？${active?`其中 ${active} 个仍在运行或等待操作。`:""}归档保留历史，不停止 Agent；后续新提醒仍正常产生。`))return;
+ managing.value=true;managementMessage.value="";sessionErrors.value.clear();let completed=0,failed=0;
+ try{
+  for(const batch of archiveBatches(rows)){
+   const response=await api<{results:ArchiveResult[]}>("sessions/archive",{sessions:batch});
+   if(response.results.length!==batch.length)throw new Error("归档回执不完整，请刷新后核对");
+   for(const target of batch){
+    const key=sessionKey(target);const result=response.results.find(item=>sessionKey(item)===key);
+    if(!result)throw new Error("归档回执缺少目标会话，请刷新后核对");
+    if(result.status===200){completed++;selectedSessions.value.delete(key);}
+    else {failed++;sessionErrors.value.set(key,result.error||"操作未确认，请核对后重试");const current=snapshot.value.sessions.find(s=>sessionKey(s)===key);if(current)selectedSessions.value.set(key,{...current});}
+   }
+  }
+  managementMessage.value=`已归档并全部已读 ${completed} 个会话${failed?`；${failed} 个未完成，请核对行内提示后重新选择并重试`:""}。`;
+ }catch(reason){managementMessage.value=`已确认完成 ${completed} 个；其余操作尚未全部确认，请刷新核对后重试。`;error.value=reason instanceof Error?reason.message:"归档失败";}
+ finally{managing.value=false;}
+}
+async function restoreSession(session:Session){
+ if(managing.value)return;managing.value=true;
+ try{await api("sessions/manage",{...sessionTarget(session),archived:false});sessionErrors.value.delete(sessionKey(session));managementMessage.value="已解除归档，已有已读状态保持。";}
+ catch(reason){sessionErrors.value.set(sessionKey(session),reason instanceof Error?reason.message:"解除归档失败");}
+ finally{managing.value=false;}
+}
 const unread = computed(() => snapshot.value.unread.filter(e=>searching([e.title,e.source_id,sourceName(e.source_id),sourceEnvironment(e.source_id),e.agent])));
 const runningCount = computed(() => snapshot.value.sessions.filter(s=>!s.archived && !snapshot.value.sources?.[s.source_id]?.archived && effectiveState(s) === "running").length);
 const waitingCount = computed(() => snapshot.value.sessions.filter(s=>!s.archived && !snapshot.value.sources?.[s.source_id]?.archived && effectiveState(s) === "waiting").length);
@@ -113,15 +149,23 @@ onUnmounted(()=>{ disposed=true; socket?.close(); if(heartbeat)clearInterval(hea
       <div v-else-if="!connected" class="notice" role="status">实时连接暂不可用，正在重连；当前列表可能已过期。</div>
       <section class="stats" aria-label="工作空间概况"><div><span>进行中的会话</span><strong>{{runningCount}}<small>运行中</small></strong></div><div><span>需要你的操作</span><strong>{{waitingCount}}<small>等待输入或批准</small></strong></div><div><span>未读提醒</span><strong>{{snapshot.unread.length}}<small>跨设备同步</small></strong></div><div><span>在线设备</span><strong>{{connected?snapshot.devices.filter(d=>d.role!=='web').length:'—'}}<small>{{connected?'当前连接':'状态待确认'}}</small></strong></div></section>
       <section class="panel">
-        <div class="panel-head"><div><h2>{{tab==='会话'?'所有主会话':tab}}</h2><p>{{tab==='适配器'?'目标版本、已安装版本与最近实际加载版本分别展示。':tab==='未读提醒'?'明确标记后同步到所有设备；失效提醒不会再次通知。':tab==='主机'?'在 Hub 统一维护显示名、归档或永久删除；主机指纹仅用于识别目标。':'从各主机汇总，随连接实时更新。'}}</p></div><div class="filters"><input v-if="tab==='会话'||tab==='未读提醒'" v-model="filter" aria-label="搜索会话或主机" placeholder="搜索会话、项目或主机" /><select v-if="tab==='会话'" v-model="stateFilter" aria-label="筛选会话状态"><option value="">全部状态</option><option v-for="s in ['running','waiting','idle','failed','interrupted','closed','unknown']" :value="s">{{stateText(s)}}</option></select><select v-if="tab==='会话'" v-model="archiveFilter" aria-label="筛选归档状态"><option value="">全部会话</option><option value="active">未归档</option><option value="archived">已归档</option></select><button v-if="tab==='未读提醒'&&unread.length" class="button" :disabled="reading.size>0" @click="markRead(unread.map(e=>e.event_id))">全部标为已读</button></div></div>
+        <div class="panel-head"><div><h2>{{tab==='会话'?'所有主会话':tab}}</h2><p>{{tab==='适配器'?'目标版本、已安装版本与最近实际加载版本分别展示。':tab==='未读提醒'?'明确标记后同步到所有设备；失效提醒不会再次通知。':tab==='主机'?'在 Hub 统一维护显示名、归档或永久删除；主机指纹仅用于识别目标。':'从各主机汇总，随连接实时更新。'}}</p></div><div class="filters"><input v-if="tab==='会话'||tab==='未读提醒'" v-model="filter" :disabled="managing" aria-label="搜索会话或主机" placeholder="搜索会话、项目或主机" /><select v-if="tab==='会话'" v-model="stateFilter" :disabled="managing" aria-label="筛选会话状态"><option value="">全部状态</option><option v-for="s in ['running','waiting','idle','failed','interrupted','closed','unknown']" :value="s">{{stateText(s)}}</option></select><select v-if="tab==='会话'" v-model="archiveFilter" :disabled="managing" aria-label="筛选归档状态"><option value="">全部会话</option><option value="active">未归档</option><option value="archived">已归档</option></select><button v-if="tab==='未读提醒'&&unread.length" class="button" :disabled="reading.size>0" @click="markRead(unread.map(e=>e.event_id))">全部标为已读</button></div></div>
+        <div v-if="tab==='会话'" class="session-toolbar">
+          <span>已选择 {{selectedSessions.size}} 个会话</span>
+          <button class="button" :disabled="managing||!connected||!selectableSessions.length" @click="toggleAllSessions">{{allSelected?'取消全选':'选择当前筛选结果'}}</button>
+          <button class="button" :disabled="managing||!connected||!selectedSessions.size" @click="archiveSessions([...selectedSessions.values()])">{{managing?'正在处理…':'归档并全部已读'}}</button>
+          <p v-if="managementMessage" role="status">{{managementMessage}}</p>
+        </div>
         <div v-if="tab==='会话'" class="table-wrap">
-          <table><thead><tr><th>会话 / 项目</th><th>来源</th><th>主机</th><th>状态</th><th>最后更新</th></tr></thead>
-            <tbody><tr v-for="s in sessions" :key="JSON.stringify([s.source_id,s.agent,s.session_id])">
+          <table><thead><tr><th class="selection-cell"><input type="checkbox" aria-label="选择当前筛选结果" :checked="allSelected" :indeterminate="partlySelected" :disabled="managing||!connected||!selectableSessions.length" @change="toggleAllSessions" /></th><th>会话 / 项目</th><th>来源</th><th>主机</th><th>状态</th><th>最后更新</th><th>操作</th></tr></thead>
+            <tbody><tr v-for="s in sessions" :key="sessionKey(s)" :class="{selected:selectedSessions.has(sessionKey(s))}">
+              <td class="selection-cell"><input v-if="!s.archived" type="checkbox" :aria-label="'选择会话：'+displayTitle(s)" :checked="selectedSessions.has(sessionKey(s))" :disabled="managing||!connected" @change="toggleSession(s)" /></td>
               <td><strong :title="displayTitle(s)">{{displayTitle(s)}}</strong><small v-if="s.alias && s.alias!==s.title">备注：{{s.alias}}</small><small>{{s.project||'未提供项目名'}}</small><span v-if="s.archived" class="badge">已归档</span></td>
               <td><span class="agent-tag">{{s.agent}}</span></td>
               <td><strong>{{sourceName(s.source_id)}}</strong><small v-if="sourceEnvironment(s.source_id)">{{sourceEnvironment(s.source_id)}}</small></td>
               <td><span class="badge" :class="effectiveState(s)">{{stateText(effectiveState(s))}}</span><small v-if="s.override_state">人工修正 · 来源：{{stateText(s.state)}}</small><small v-if="s.override_state && s.override_at">修正于 {{formatTime(s.override_at)}}</small></td>
               <td class="muted">{{formatTime(s.updated_at)}}</td>
+              <td class="session-actions"><button class="button" :disabled="managing||!connected" @click="s.archived?restoreSession(s):archiveSessions([s])">{{s.archived?'解除归档':'归档并全部已读'}}</button><small v-if="sessionErrors.has(sessionKey(s))" role="alert">{{sessionErrors.get(sessionKey(s))}}</small></td>
             </tr></tbody>
           </table>
           <div v-if="!sessions.length" class="empty"><span>○</span><h3>{{filter||stateFilter||archiveFilter?'没有匹配的会话':'还没有会话'}}</h3><p>{{filter||stateFilter||archiveFilter?'调整搜索、状态或归档筛选后重试。':'连接主机 Bridge，并在已接入的 Agent 中开始一个会话。'}}</p></div>
@@ -133,7 +177,7 @@ onUnmounted(()=>{ disposed=true; socket?.close(); if(heartbeat)clearInterval(hea
         <div v-else-if="tab==='推送记录'" class="table-wrap"><table><thead><tr><th>渠道</th><th>结果 / 原因</th><th>HTTP / 业务状态</th><th>尝试次数</th><th>事件</th><th>下次尝试</th></tr></thead><tbody><tr v-for="p in pushes" :key="p.event_id+p.channel"><td>{{p.channel}}</td><td><span class="badge" :class="p.status">{{pushText(p.status)}}</span><small v-if="p.failure_reason">{{p.failure_reason}}</small></td><td>{{p.http_status || '—'}} / {{p.business_status ?? '—'}}</td><td>{{p.attempts}}</td><td class="mono">{{p.event_id}}</td><td>{{p.status==='pending'?formatTime(p.next_at):'—'}}</td></tr></tbody></table><div v-if="!pushes.length" class="empty"><span>↗</span><h3>暂无推送记录</h3><p>配置手机 HTTP 渠道后，这里展示最近 200 条投递结果。</p></div></div>
         <div v-else class="table-wrap"><table><thead><tr><th>事件</th><th>来源 / 主机</th><th>通知状态</th><th>时间</th></tr></thead><tbody><tr v-for="e in history" :key="e.event_id"><td><strong>{{e.title}}</strong><small>{{e.kind}}</small></td><td>{{e.agent}} · {{sourceName(e.source_id)}}</td><td>{{e.read?'已读':e.valid?'有效':'已失效或无需提醒'}}</td><td>{{formatTime(e.occurred_at)}}</td></tr></tbody></table><div class="history-footer"><button class="button" @click="loadHistory(true)">加载更早记录</button></div></div>
       </section>
-      <footer>AgentPulse <span>人工修正保留来源状态 · 归档不清除未读</span></footer>
+      <footer>AgentPulse <span>归档保留历史并标记已有事件已读</span></footer>
     </main>
   </div>
 </template>

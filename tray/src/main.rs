@@ -34,6 +34,7 @@ use ui::{Kind, Shared, Surface};
 #[derive(Clone, Debug)]
 enum Command {
     Show(bool),
+    ResizeList(usize),
     Active,
     Attention,
     Detail(SessionKey),
@@ -42,7 +43,7 @@ enum Command {
     HostPolicy(String, bool),
     AwayMinutes(u64),
     ToggleEvent(String),
-    ReportVisible(String),
+    AutoReadDelay(u64),
     ResetFloat,
     Drag(i32, i32),
     Settings,
@@ -275,6 +276,7 @@ fn run() -> Result<(), String> {
             }
         });
     let away_minutes = settings.away_after_minutes;
+    let auto_read_delay_ms = settings.auto_read_delay_ms;
     agent_pulse_tray::desktop::configure(if demo_mode { 0 } else { away_minutes });
     let (updates_tx, updates_rx) = async_channel::unbounded();
     let (view, input, worker) = if demo_mode {
@@ -325,9 +327,8 @@ fn run() -> Result<(), String> {
         selected: None,
         history: vec![],
         expanded_events: Default::default(),
-        visible_events: Default::default(),
-        visible_elapsed: Default::default(),
-        read_requested: Default::default(),
+        reading: Default::default(),
+        auto_read_delay_ms,
         history_more: false,
         history_newer: false,
         timeline_cursor: 0,
@@ -396,8 +397,16 @@ fn run() -> Result<(), String> {
                 let mut emphasis_until: Option<Instant> = None;
                 let mut bridge_check = Instant::now();
                 let mut menu_dirty = true;
+                let mut list_placement = None;
                 loop {
-                    let tick_ms = floating.interval_ms();
+                    let detail_open = detail
+                        .update(cx, |_, w, _| platform::visible(platform::handle(w)))
+                        .unwrap_or(false);
+                    let tick_ms = if detail_open {
+                        floating.interval_ms().min(50)
+                    } else {
+                        floating.interval_ms()
+                    };
                     cx.background_executor()
                         .timer(Duration::from_millis(tick_ms))
                         .await;
@@ -414,19 +423,8 @@ fn run() -> Result<(), String> {
                     let detail_visible = detail
                         .update(cx, |_, w, _| platform::readable(platform::handle(w)))
                         .unwrap_or(false);
-                    let visible_reads =
-                        if detail_visible && agent_pulse_tray::desktop::status().0 == Some(false) {
-                            shared
-                                .borrow_mut()
-                                .advance_read_visibility(Duration::from_millis(tick_ms))
-                        } else {
-                            let mut data = shared.borrow_mut();
-                            data.visible_events.clear();
-                            data.visible_elapsed.clear();
-                            Vec::new()
-                        };
-                    if !visible_reads.is_empty() {
-                        let _ = tx.try_send(Command::Read(visible_reads));
+                    if !detail_visible || agent_pulse_tray::desktop::status().0 != Some(false) {
+                        shared.borrow_mut().reading.reset_timing();
                     }
                     let needs_read_poll = {
                         let data = shared.borrow();
@@ -468,7 +466,8 @@ fn run() -> Result<(), String> {
                                 .map(|e| e.event_id)
                                 .collect();
                             // 保存失败时重新允许可见阅读提交；成功后的本地待确认状态仍会覆盖未读。
-                            data.read_requested
+                            data.reading
+                                .requested
                                 .retain(|id| !current_unread.contains(id));
                             // 已读只更新标记，不改变本次浏览的展开状态，避免正文跳动。
                             for event in &mut data.history {
@@ -736,16 +735,27 @@ fn run() -> Result<(), String> {
                             }
                             Command::Show(from_float) => {
                                 let rows = shared.borrow().sessions().len();
-                                let height = (rows.min(6) as f32 * 64. + 136.).clamp(180., 480.);
-                                let _ = list.update(cx, |s, w, cx| {
-                                    platform::place_list(
-                                        w,
-                                        if from_float { Some(float_hwnd) } else { None },
-                                        height,
-                                    );
-                                    w.focus(&s.focus);
-                                    cx.notify();
-                                });
+                                list_placement = list
+                                    .update(cx, |s, w, cx| {
+                                        let placement = platform::place_list(
+                                            w,
+                                            if from_float { Some(float_hwnd) } else { None },
+                                            rows,
+                                        );
+                                        w.focus(&s.focus);
+                                        cx.notify();
+                                        placement
+                                    })
+                                    .ok();
+                            }
+                            Command::ResizeList(rows) => {
+                                if let Some(anchor) = list_placement {
+                                    let _ = list.update(cx, |_, w, _| {
+                                        if platform::visible(platform::handle(w)) {
+                                            platform::resize_list(w, anchor, rows);
+                                        }
+                                    });
+                                }
                             }
                             Command::HostPolicy(source, wake) => {
                                 let mut next = host_preferences.read().unwrap().clone();
@@ -925,7 +935,7 @@ fn run() -> Result<(), String> {
                                 {
                                     let mut data = shared.borrow_mut();
                                     for id in &ids {
-                                        data.visible_elapsed.remove(id);
+                                        data.reading.forget(id);
                                     }
                                 }
                                 if let Some(input) = &input {
@@ -952,16 +962,33 @@ fn run() -> Result<(), String> {
                             Command::ToggleEvent(id) => {
                                 let mut data = shared.borrow_mut();
                                 if data.expanded_events.remove(&id) {
-                                    data.visible_events.remove(&id);
-                                    data.visible_elapsed.remove(&id);
+                                    data.reading.forget(&id);
                                 } else {
                                     data.expanded_events.insert(id);
                                 }
                                 drop(data);
                                 notify(detail, cx);
                             }
-                            Command::ReportVisible(id) => {
-                                shared.borrow_mut().visible_events.insert(id);
+                            Command::AutoReadDelay(ms) => {
+                                let result = if demo_mode {
+                                    Ok(())
+                                } else {
+                                    Settings::set_auto_read_delay(&setup_settings.config_path, ms)
+                                };
+                                let mut data = shared.borrow_mut();
+                                match result {
+                                    Ok(()) => {
+                                        if data.auto_read_delay_ms != ms {
+                                            data.auto_read_delay_ms = ms;
+                                            setup_settings.auto_read_delay_ms = ms;
+                                            data.reading.reset_timing();
+                                        }
+                                        data.startup_message = "自动已读时间已保存并生效。".into();
+                                    }
+                                    Err(e) => data.startup_message = e,
+                                }
+                                drop(data);
+                                notify(settings_window, cx);
                             }
                             Command::FocusedEvent(id) => {
                                 let mut data = shared.borrow_mut();
@@ -976,8 +1003,7 @@ fn run() -> Result<(), String> {
                                         data.focus_event = Some(event.event_id.clone());
                                         data.unread_position = Some(event.position);
                                         data.expanded_events.insert(event.event_id);
-                                        data.visible_events.clear();
-                                        data.visible_elapsed.clear();
+                                        data.reading.reset_timing();
                                     } else {
                                         data.reset_timeline(Some(event));
                                         if let (Some(request), Some(requests)) =
@@ -1104,8 +1130,8 @@ fn run() -> Result<(), String> {
                                     .retain(|e| e.event_id != event.event_id);
                                 data.view.state.pending_reads.remove(&event.event_id);
                                 data.expanded_events.insert(event.event_id.clone());
-                                data.visible_elapsed.remove(&event.event_id);
-                                data.read_requested.remove(&event.event_id);
+                                data.reading.forget(&event.event_id);
+                                data.reading.requested.remove(&event.event_id);
                                 data.view.state.snapshot.unread.insert(0, event);
                                 drop(data);
                                 let _ = tx.try_send(Command::Detail(key));

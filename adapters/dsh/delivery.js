@@ -42,6 +42,7 @@ const MAX_BYTES = 2 << 20;
 export function createSender(address, signal, onError) {
   const queues = new Map();
   let count = 0, bytes = 0;
+  const running = new Set();
   async function drain(id, queue) {
     try {
       while (queue.length && !signal.aborted) {
@@ -62,7 +63,7 @@ export function createSender(address, signal, onError) {
       queues.delete(id);
     }
   }
-  return (event) => {
+  const send = (event) => {
     if (!event || signal.aborted) return;
     const size = Buffer.byteLength(JSON.stringify(event));
     if (count >= MAX_EVENTS || bytes + size > MAX_BYTES) {
@@ -73,6 +74,13 @@ export function createSender(address, signal, onError) {
     const fresh = !queue;
     if (fresh) { queue = []; queues.set(event.session_id, queue); }
     queue.push({ event, bytes: size }); count++; bytes += size;
-    if (fresh) void drain(event.session_id, queue);
+    if (fresh) {
+      const task = drain(event.session_id, queue);
+      running.add(task);
+      void task.finally(() => running.delete(task));
+    }
   };
+  // 卸载时允许调用方有界等待已有队列，不增加新的递交或重试通路。
+  send.flush = () => Promise.all([...running]);
+  return send;
 }

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     io::ErrorKind,
     net::{TcpStream, ToSocketAddrs},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 use tungstenite::{Message, client::IntoClientRequest, stream::MaybeTlsStream};
@@ -47,14 +47,95 @@ fn view(store: &Store, status: &str) -> View {
     }
 }
 
-// 网络和落盘只有一个工作线程；GUI 只接收完成后的状态，不等待网络。
+struct LocalState {
+    store: Store,
+    status: String,
+    confirmed_reads: std::collections::BTreeMap<String, Instant>,
+}
+
+// 网络等待不持有状态锁；本地操作与网络结果共用同一个 Store 串行落盘。
+#[derive(Clone)]
+struct SharedStore {
+    inner: Arc<Mutex<LocalState>>,
+    updates: async_channel::Sender<View>,
+}
+impl SharedStore {
+    fn with<T>(&self, action: impl FnOnce(&mut Store) -> T) -> T {
+        action(&mut self.inner.lock().unwrap().store)
+    }
+    fn publish(&self, status: &str) {
+        let mut local = self.inner.lock().unwrap();
+        local.status = status.into();
+        let _ = self
+            .updates
+            .send_blocking(view(&local.store, &local.status));
+    }
+    fn confirm_reads(&self, ids: &[String]) -> Result<(), String> {
+        let mut local = self.inner.lock().unwrap();
+        local.store.change(|s| {
+            for id in ids {
+                s.pending_reads.remove(id);
+            }
+            s.snapshot
+                .unread
+                .retain(|event| !ids.contains(&event.event_id));
+        })?;
+        // Hub 已确认，但早于该确认生成的同步帧仍可能在途，不能复活刚读过的提醒。
+        local
+            .confirmed_reads
+            .extend(ids.iter().map(|id| (id.clone(), Instant::now())));
+        Ok(())
+    }
+    fn accept_snapshot(&self, mut snapshot: crate::model::Snapshot) -> Result<String, String> {
+        let mut local = self.inner.lock().unwrap();
+        snapshot
+            .unread
+            .retain(|event| !local.confirmed_reads.contains_key(&event.event_id));
+        local.store.change(|s| {
+            s.notified
+                .retain(|id| snapshot.unread.iter().any(|e| &e.event_id == id));
+            s.snapshot = snapshot;
+        })?;
+        local.store.force_baseline = false;
+        Ok(json!({"type":"ack","payload":{"run_id":local.store.state.snapshot.run_id,"version":local.store.state.snapshot.version}}).to_string())
+    }
+    fn confirm_checkpoint(&self, confirmed: Instant) {
+        let mut local = self.inner.lock().unwrap();
+        local.store.snapshot_confirmed_at = Some(confirmed);
+        // 只有读回执之后发出的探测已得到权威确认，才能释放在途帧保护。
+        local
+            .confirmed_reads
+            .retain(|_, read_at| *read_at >= confirmed);
+    }
+    fn apply_local(&self, command: Input) {
+        let mut local = self.inner.lock().unwrap();
+        match command {
+            Input::Read(ids) => {
+                local.store.error = None;
+                let _ = local.store.change(|s| s.pending_reads.extend(ids));
+            }
+            Input::Notified(ids) => {
+                let _ = local.store.change(|s| s.notified.extend(ids));
+            }
+            _ => unreachable!(),
+        }
+        let _ = self
+            .updates
+            .send_blocking(view(&local.store, &local.status));
+    }
+}
+
 pub struct Worker {
     pub input: mpsc::Sender<Input>,
     handle: Option<std::thread::JoinHandle<()>>,
+    commands: Option<std::thread::JoinHandle<()>>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.input.send(Input::Stop);
+        if let Some(handle) = self.commands.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -62,19 +143,45 @@ impl Drop for Worker {
 }
 pub fn start(settings: Settings, store: Store, updates: async_channel::Sender<View>) -> Worker {
     let (tx, rx) = mpsc::channel();
-    let handle = std::thread::spawn(move || worker(settings, store, rx, updates));
+    let (network_tx, network_rx) = mpsc::channel();
+    let local = SharedStore {
+        inner: Arc::new(Mutex::new(LocalState {
+            store,
+            status: "正在连接".into(),
+            confirmed_reads: Default::default(),
+        })),
+        updates,
+    };
+    let commands_store = local.clone();
+    let commands = std::thread::spawn(move || {
+        while let Ok(command) = rx.recv() {
+            match command {
+                Input::Read(_) | Input::Notified(_) => {
+                    let read = matches!(command, Input::Read(_));
+                    commands_store.apply_local(command);
+                    if read {
+                        let _ = network_tx.send(Input::Refresh);
+                    }
+                }
+                Input::Stop => {
+                    let _ = network_tx.send(Input::Stop);
+                    break;
+                }
+                other => {
+                    let _ = network_tx.send(other);
+                }
+            }
+        }
+    });
+    let handle = std::thread::spawn(move || worker(settings, local, network_rx));
     Worker {
         input: tx,
         handle: Some(handle),
+        commands: Some(commands),
     }
 }
 
-fn worker(
-    settings: Settings,
-    mut store: Store,
-    input: mpsc::Receiver<Input>,
-    updates: async_channel::Sender<View>,
-) {
+fn worker(settings: Settings, store: SharedStore, input: mpsc::Receiver<Input>) {
     let client: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(8)))
         .max_redirects(0)
@@ -82,15 +189,21 @@ fn worker(
         .into();
     let mut desktop = crate::desktop::status();
     let mut retry_seconds = 2;
-    let _ = updates.send_blocking(view(
-        &store,
+    store.publish(
         if settings.hub_url.is_empty() && settings.relay().relay_url.is_empty() {
             "尚未配置连接"
         } else {
             "正在连接"
         },
-    ));
+    );
     loop {
+        // 即使网络失败，也及时消费停止命令；阅读命令已由本地线程完成保存。
+        if input
+            .try_iter()
+            .any(|command| matches!(command, Input::Stop))
+        {
+            return;
+        }
         crate::discovery::refresh(&settings);
         let relay = settings.relay();
         let endpoints = [
@@ -102,14 +215,13 @@ fn worker(
             let result = connected(
                 (base, token, label),
                 &client,
-                &mut store,
+                &store,
                 &input,
-                &updates,
                 &mut desktop,
                 &settings,
             );
-            store.snapshot_confirmed_at = None;
-            let _ = updates.send_blocking(view(&store, "连接中断 · 显示本地缓存"));
+            store.with(|s| s.snapshot_confirmed_at = None);
+            store.publish("连接中断 · 显示本地缓存");
             if matches!(result, Ok(false)) {
                 return;
             }
@@ -119,45 +231,17 @@ fn worker(
         } else {
             "连接中断 · 显示本地缓存"
         };
-        let _ = updates.send_blocking(view(&store, status));
+        store.publish(status);
         if connection_started.elapsed() > Duration::from_secs(35) {
-            retry_seconds = 2
+            retry_seconds = 2;
         }
         match input.recv_timeout(Duration::from_secs(retry_seconds)) {
             Ok(Input::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            Ok(command) => {
-                apply(command, &mut store, &updates, status, &mut desktop);
-            }
+            Ok(Input::Desktop { locked, fullscreen }) => desktop = (locked, fullscreen),
             _ => {}
         }
         retry_seconds = (retry_seconds * 2).min(30);
     }
-}
-
-fn apply(
-    command: Input,
-    store: &mut Store,
-    updates: &async_channel::Sender<View>,
-    status: &str,
-    desktop: &mut (Option<bool>, Option<bool>),
-) -> bool {
-    match command {
-        Input::Stop => return false,
-        Input::Refresh => {}
-        Input::Notified(ids) => {
-            let _ = store.change(|s| s.notified.extend(ids));
-        }
-        Input::Desktop { locked, fullscreen } => *desktop = (locked, fullscreen),
-        Input::Read(ids) => {
-            store.error = None;
-            let result = store.change(|s| s.pending_reads.extend(ids));
-            let _ = updates.send_blocking(view(
-                store,
-                result.as_ref().err().map(String::as_str).unwrap_or(status),
-            ));
-        }
-    };
-    true
 }
 
 fn connect(
@@ -214,9 +298,9 @@ fn flush_reads(
     client: &ureq::Agent,
     base: &str,
     token: &str,
-    store: &mut Store,
+    store: &SharedStore,
 ) -> Result<(), String> {
-    let ids: Vec<_> = store.state.pending_reads.iter().cloned().collect();
+    let ids: Vec<_> = store.with(|s| s.state.pending_reads.iter().cloned().collect());
     for chunk in ids.chunks(256) {
         let payload = json!({"event_ids":chunk});
         crate::network::record("reads", payload.to_string().len(), 0);
@@ -235,11 +319,7 @@ fn flush_reads(
             .map_err(|_| "已读回执读取失败")?;
         crate::network::record("reads", 0, raw.len());
         if status == 200 {
-            store.change(|s| {
-                for id in chunk {
-                    s.pending_reads.remove(id);
-                }
-            })?;
+            store.confirm_reads(chunk)?;
         } else if status != 202 {
             return Err("已读确认无效".into());
         }
@@ -250,25 +330,29 @@ fn flush_reads(
 fn connected(
     endpoint: (&str, &str, &str),
     client: &ureq::Agent,
-    store: &mut Store,
+    store: &SharedStore,
     input: &mpsc::Receiver<Input>,
-    updates: &async_channel::Sender<View>,
     desktop: &mut (Option<bool>, Option<bool>),
     settings: &Settings,
 ) -> Result<bool, String> {
     let (base, token, label) = endpoint;
-    store.snapshot_confirmed_at = None;
+    store.with(|s| s.snapshot_confirmed_at = None);
     flush_reads(client, base, token, store)?;
     let mut socket = connect(base, token)?;
     crate::network::record("connections", 0, 0);
-    let cursor = if store.force_baseline {
-        json!({"run_id":"","version":0})
-    } else {
-        json!({"run_id":store.state.snapshot.run_id,"version":store.state.snapshot.version})
-    };
+    let (cursor, device_id) = store.with(|s| {
+        (
+            if s.force_baseline {
+                json!({"run_id":"","version":0})
+            } else {
+                json!({"run_id":s.state.snapshot.run_id,"version":s.state.snapshot.version})
+            },
+            s.state.device_id.clone(),
+        )
+    });
     let probe = uuid::Uuid::new_v4().to_string();
     let mut probes = std::collections::BTreeMap::from([(probe.clone(), Instant::now())]);
-    let hello=json!({"type":"sync_hello","request_id":probe,"payload":{"device":{"id":store.state.device_id,"role":"tray","host_name":settings.host_name,"locked":desktop.0,"fullscreen":desktop.1},"cursor":cursor}}).to_string();
+    let hello=json!({"type":"sync_hello","request_id":probe,"payload":{"device":{"id":device_id,"role":"tray","host_name":settings.host_name,"locked":desktop.0,"fullscreen":desktop.1},"cursor":cursor}}).to_string();
     crate::network::record("sync", hello.len(), 0);
     socket
         .send(Message::Text(hello.into()))
@@ -286,10 +370,14 @@ fn connected(
         *desktop = crate::desktop::status();
         let mut read_changed = false;
         while let Ok(command) = input.try_recv() {
-            read_changed |= matches!(command, Input::Read(_) | Input::Refresh);
-            if !apply(command, store, updates, label, desktop) {
-                let _ = socket.close(None);
-                return Ok(false);
+            match command {
+                Input::Stop => {
+                    let _ = socket.close(None);
+                    return Ok(false);
+                }
+                Input::Refresh => read_changed = true,
+                Input::Desktop { locked, fullscreen } => *desktop = (locked, fullscreen),
+                _ => unreachable!(),
             }
         }
         if read_changed {
@@ -307,15 +395,13 @@ fn connected(
             let probe = uuid::Uuid::new_v4().to_string();
             probes.retain(|_, at| at.elapsed() < Duration::from_secs(35));
             probes.insert(probe.clone(), Instant::now());
-            let msg=json!({"type":"heartbeat","request_id":probe,"payload":{"run_id":store.state.snapshot.run_id,"version":store.state.snapshot.version}}).to_string();
+            let msg=store.with(|s| json!({"type":"heartbeat","request_id":probe,"payload":{"run_id":s.state.snapshot.run_id,"version":s.state.snapshot.version}}).to_string());
             crate::network::record("sync", msg.len(), 0);
             socket
                 .send(Message::Text(msg.into()))
                 .map_err(|_| "同步心跳失败")?;
             heartbeat = Instant::now();
-            if !store.state.pending_reads.is_empty() {
-                flush_reads(client, base, token, store)?;
-            }
+            flush_reads(client, base, token, store)?;
         }
         let mut quiet = false;
         let bytes = match socket.read() {
@@ -345,39 +431,42 @@ fn connected(
             let message: Value = serde_json::from_slice(&bytes).map_err(|_| "同步消息无效")?;
             match message["type"].as_str() {
                 Some("sync") => {
-                    store.snapshot_confirmed_at = None;
                     synced = false;
                     let delta: crate::delta::Delta =
                         serde_json::from_value(message["payload"].clone())
                             .map_err(|_| "增量格式无效")?;
-                    store.force_baseline = true;
-                    let mut snapshot = delta.apply(&store.state.snapshot)?;
+                    let previous = store.with(|s| {
+                        s.snapshot_confirmed_at = None;
+                        s.force_baseline = true;
+                        s.state.snapshot.clone()
+                    });
+                    let mut snapshot = delta.apply(&previous)?;
                     crate::body_cache::hydrate(
                         client,
                         base,
                         token,
                         &settings.data_dir,
                         &mut snapshot.unread,
-                        &store.state.snapshot.unread,
+                        &previous.unread,
                     )?;
-                    store.change(|s| {
-                        s.notified
-                            .retain(|id| snapshot.unread.iter().any(|e| &e.event_id == id));
-                        s.snapshot = snapshot;
-                    })?;
-                    store.force_baseline = false;
-                    let ack=json!({"type":"ack","payload":{"run_id":store.state.snapshot.run_id,"version":store.state.snapshot.version}}).to_string();
+                    let ack = store.accept_snapshot(snapshot)?;
                     crate::network::record("sync", ack.len(), 0);
                     socket
                         .send(Message::Text(ack.into()))
                         .map_err(|_| "同步确认失败")?;
                 }
                 Some("checkpoint") => {
-                    if message["payload"]["run_id"].as_str() != Some(&store.state.snapshot.run_id)
-                        || message["payload"]["version"].as_u64()
-                            != Some(store.state.snapshot.version)
-                    {
-                        store.force_baseline = true;
+                    let valid = store.with(|s| {
+                        let valid = message["payload"]["run_id"].as_str()
+                            == Some(&s.state.snapshot.run_id)
+                            && message["payload"]["version"].as_u64()
+                                == Some(s.state.snapshot.version);
+                        if !valid {
+                            s.force_baseline = true;
+                        }
+                        valid
+                    });
+                    if !valid {
                         return Err("权威状态位置不匹配".into());
                     }
                     let confirmed = message["payload"]["probe"]
@@ -386,28 +475,31 @@ fn connected(
                         .copied()
                         .filter(|at| at.elapsed() < Duration::from_secs(35))
                         .ok_or("权威状态确认已过期")?;
-                    store.snapshot_confirmed_at = Some(confirmed);
+                    store.confirm_checkpoint(confirmed);
                     synced = true;
-                    let _ = updates.send_blocking(view(store, label));
+                    store.publish(label);
                 }
                 _ => return Err("不支持的同步消息".into()),
             }
         }
-        // 设备未知、锁屏和全屏均不弹出；解锁后先同步已读与快照。
+        // 读取与发送提醒同持状态锁，防止本地已读后再次发出旧提醒。
         if synced && quiet && desktop.0 == Some(false) && desktop.1 == Some(false) {
-            let candidates = store.state.notifications();
             let muted = settings.preferences.read().unwrap().muted_sources.clone();
-            let suppressed: Vec<_> = candidates
+            let mut local = store.inner.lock().unwrap();
+            let suppressed: Vec<_> = local
+                .store
+                .state
+                .notifications()
                 .iter()
                 .filter(|e| muted.contains(&e.source_id))
                 .map(|e| e.event_id.clone())
                 .collect();
             if !suppressed.is_empty() {
-                store.change(|s| s.notified.extend(suppressed))?;
+                local.store.change(|s| s.notified.extend(suppressed))?;
             }
-            let notifications = store.state.notifications_for(&muted);
+            let notifications = local.store.state.notifications_for(&muted);
             if !notifications.is_empty() {
-                let mut update = view(store, label);
+                let mut update = view(&local.store, label);
                 let count = notifications.len();
                 let mut alert = notifications.into_iter().next().unwrap();
                 if count > 1 {
@@ -418,7 +510,7 @@ fn connected(
                     alert.body = "打开列表查看各会话的最新结果。".into();
                 }
                 update.alert = Some(alert);
-                let _ = updates.send_blocking(update);
+                let _ = store.updates.send_blocking(update);
             }
         }
 
@@ -471,6 +563,89 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     #[test]
+    fn local_reads_are_durable_while_network_discovery_is_blocked() {
+        let dir = std::env::temp_dir().join(format!("read-latency-{}", uuid::Uuid::new_v4()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut bytes = [0; 2048];
+            let _ = connection.read(&mut bytes);
+            accepted_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let state = dir.join("state.json");
+        let store = Store::open(&state).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let worker = start(
+            Settings {
+                hub_url: format!("http://{address}"),
+                data_dir: dir.clone(),
+                ..Default::default()
+            },
+            store,
+            tx,
+        );
+        accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        worker
+            .input
+            .send(Input::Read(vec!["local-read".into()]))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let mut saved = false;
+        while Instant::now() < deadline {
+            while let Ok(view) = rx.try_recv() {
+                saved |= view.state.pending_reads.contains("local-read");
+            }
+            if saved {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.input.send(Input::Stop).unwrap();
+        let _ = release_tx.send(());
+        server.join().unwrap();
+        drop(worker);
+        assert!(saved, "本地已读不应等待远程配置请求完成");
+        let stored: State = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert!(stored.pending_reads.contains("local-read"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn in_flight_snapshot_cannot_restore_confirmed_reads() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::open(&dir.join("state.json")).unwrap();
+        let (updates, _) = async_channel::unbounded();
+        let store = SharedStore {
+            inner: Arc::new(Mutex::new(LocalState {
+                store,
+                status: "离线".into(),
+                confirmed_reads: Default::default(),
+            })),
+            updates,
+        };
+        let mut snapshot = crate::model::Snapshot::default();
+        snapshot.unread.push(Event {
+            event_id: "read".into(),
+            ..Default::default()
+        });
+        store.accept_snapshot(snapshot.clone()).unwrap();
+        store.apply_local(Input::Read(vec!["read".into()]));
+        store.confirm_reads(&["read".into()]).unwrap();
+        store.accept_snapshot(snapshot).unwrap();
+        assert!(store.with(|s| s.state.snapshot.unread.is_empty()));
+        store
+            .accept_snapshot(crate::model::Snapshot::default())
+            .unwrap();
+        assert!(!store.inner.lock().unwrap().confirmed_reads.is_empty());
+        store.confirm_checkpoint(Instant::now());
+        assert!(store.inner.lock().unwrap().confirmed_reads.is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn relay_acceptance_keeps_pending_until_hub_commit() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut store = Store::open(&dir.join("state.json")).unwrap();
@@ -479,6 +654,15 @@ mod tests {
                 s.pending_reads.insert("offline-read".into());
             })
             .unwrap();
+        let (updates, _) = async_channel::unbounded();
+        let store = SharedStore {
+            inner: Arc::new(Mutex::new(LocalState {
+                store,
+                status: "离线".into(),
+                confirmed_reads: Default::default(),
+            })),
+            updates,
+        };
         let client: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(3)))
             .build()
@@ -514,10 +698,10 @@ mod tests {
                 }
                 stream.write_all(format!("HTTP/1.1 {status} OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes()).unwrap();
             });
-            flush_reads(&client, &format!("http://{address}"), "", &mut store).unwrap();
+            flush_reads(&client, &format!("http://{address}"), "", &store).unwrap();
             server.join().unwrap();
             assert_eq!(
-                store.state.pending_reads.contains("offline-read"),
+                store.with(|s| s.state.pending_reads.contains("offline-read")),
                 status == 202
             );
         }
