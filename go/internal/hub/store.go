@@ -311,7 +311,14 @@ WHERE source_id=? AND agent=? AND session_id=? AND notify=1
 		}
 
 		if !stateOnly {
-			if _, err = tx.ExecContext(ctx, `UPDATE session_management SET override_state='',override_at='',revision=revision+1 WHERE source_id=? AND agent=? AND session_id=? AND override_state<>''`, e.SourceID, e.Agent, e.SessionID); err != nil {
+			if e.State() == "running" || e.State() == "waiting" {
+				// 只有已通过顺序、历史和连接校验的新活动才重新激活会话。
+				_, err = tx.ExecContext(ctx, `UPDATE session_management SET archived=0,override_state='',override_at='',revision=revision+1 WHERE source_id=? AND agent=? AND session_id=? AND (archived<>0 OR override_state<>'')`, e.SourceID, e.Agent, e.SessionID)
+			} else {
+				// 归档后的终态、关闭或未知状态不撤销人工结束，也不解除归档。
+				_, err = tx.ExecContext(ctx, `UPDATE session_management SET override_state='',override_at='',revision=revision+1 WHERE source_id=? AND agent=? AND session_id=? AND archived=0 AND override_state<>''`, e.SourceID, e.Agent, e.SessionID)
+			}
+			if err != nil {
 				return false, err
 			}
 		}

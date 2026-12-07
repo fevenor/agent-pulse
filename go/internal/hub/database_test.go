@@ -50,7 +50,7 @@ func TestCurrentDatabasePersistsNamesReadsManagementAndUncertainPush(t *testing.
 			t.Fatal(err)
 		}
 		s, err := reopened.Snapshot(ctx)
-		if err != nil || len(s.Sessions) != 1 || s.Sessions[0].Title != e.SessionTitle || s.Sessions[0].Alias != alias || !s.Sessions[0].Archived || len(s.Unread) != 0 {
+		if err != nil || len(s.Sessions) != 1 || s.Sessions[0].Title != e.SessionTitle || s.Sessions[0].Alias != alias || !s.Sessions[0].Archived || s.Sessions[0].State != "idle" || s.Sessions[0].OverrideState != "closed" || s.Sessions[0].OverrideAt == "" || len(s.Unread) != 0 {
 			t.Fatal("当前格式重开不得丢失名称、管理或已读", s, err)
 		}
 		var state string

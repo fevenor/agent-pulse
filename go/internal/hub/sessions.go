@@ -120,17 +120,29 @@ func (h *Hub) ManageSession(ctx context.Context, req protocol.SessionChange) err
 		return err
 	}
 	defer tx.Rollback()
-	var last string
-	if err = tx.QueryRowContext(ctx, `SELECT last_event_id FROM sessions WHERE source_id=? AND agent=? AND session_id=?`, req.SourceID, req.Agent, req.SessionID).Scan(&last); err != nil {
+	var last, state, override string
+	if err = tx.QueryRowContext(ctx, `SELECT last_event_id,state FROM sessions WHERE source_id=? AND agent=? AND session_id=?`, req.SourceID, req.Agent, req.SessionID).Scan(&last, &state); err != nil {
 		return err
 	}
 	var revision int64
-	err = tx.QueryRowContext(ctx, `SELECT revision FROM session_management WHERE source_id=? AND agent=? AND session_id=?`, req.SourceID, req.Agent, req.SessionID).Scan(&revision)
+	err = tx.QueryRowContext(ctx, `SELECT revision,override_state FROM session_management WHERE source_id=? AND agent=? AND session_id=?`, req.SourceID, req.Agent, req.SessionID).Scan(&revision, &override)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if last != req.LastEventID || revision != req.ManagementVersion {
 		return ErrSessionChanged
+	}
+	if req.OverrideState != nil {
+		override = *req.OverrideState
+	}
+	effective := state
+	if override != "" {
+		effective = override
+	}
+	// 归档待继续会话同时记录人工结束，保留来源事实，沿用归档全部已读，不合成完成事件。
+	if req.Archived != nil && *req.Archived && effective == "idle" {
+		closed := "closed"
+		req.OverrideState = &closed
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO session_management(source_id,agent,session_id) VALUES(?,?,?) ON CONFLICT DO NOTHING`, req.SourceID, req.Agent, req.SessionID); err != nil {
 		return err

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"agent-pulse/internal/config"
@@ -71,6 +72,17 @@ func updateHookConfigWithExecutable(c config.Bridge, configPath string, p Packag
 		windowsCommands := codexSharedWindowsCommands(c.Adapters.Managed[p.ID], events, prefix)
 		// systemd不一定继承WSL_DISTRO_NAME；已安装的平台分支仍须保留，不能被后台同步抹掉。
 		sharedCodex := p.ID == "codex" && runtime.GOOS == "linux" && strings.HasPrefix(filepath.ToSlash(c.Adapters.Managed[p.ID]), "/mnt/") && (os.Getenv("WSL_DISTRO_NAME") != "" || len(windowsCommands) > 0)
+		direct := map[string]bool{}
+		for _, event := range p.DirectHooks {
+			direct[event] = true
+		}
+		if enable {
+			for event := range p.Hooks {
+				if _, exists := events[event]; !exists {
+					events[event] = []any{}
+				}
+			}
+		}
 		for event, value := range events {
 			entries, ok := value.([]any)
 			if !ok {
@@ -79,6 +91,32 @@ func updateHookConfigWithExecutable(c config.Bridge, configPath string, p Packag
 				}
 				return nil, errors.New("hook 事件配置必须为数组")
 			}
+			matcher, wanted := p.Hooks[event]
+			var handler map[string]any
+			var replacement any
+			if enable && wanted {
+				// Codex的结束和中断事件上限为三秒；其他事件保留冷启动余量。
+				timeout := 5
+				if p.ID == "codex" && (event == "SessionEnd" || event == "Interrupt") {
+					timeout = 3
+				}
+				handler = map[string]any{"type": "command", "command": hookCommand(prefix, event), "timeout": timeout}
+				if sharedCodex {
+					windows := windowsCommands[event]
+					if windows == "" {
+						windows, err = codexWSLCommand(exe, cfg, event)
+						if err != nil {
+							return nil, err
+						}
+					}
+					handler["command_windows"] = windows
+				}
+				replacement = map[string]any{"matcher": matcher, "hooks": []any{handler}}
+				if direct[event] {
+					replacement = handler
+				}
+			}
+			placed := false
 			kept := []any{}
 			for _, entry := range entries {
 				group, ok := entry.(map[string]any)
@@ -86,64 +124,75 @@ func updateHookConfigWithExecutable(c config.Bridge, configPath string, p Packag
 					return nil, errors.New("hook 条目必须为对象")
 				}
 				if command, ok := group["command"].(string); ok && ownsHookCommand(command, prefix) {
+					if replacement != nil && !placed {
+						kept = append(kept, replacement)
+						placed = true
+					}
 					continue
 				}
 				if list, ok := group["hooks"].([]any); ok {
 					rest := []any{}
+					firstOwned := -1
 					for _, item := range list {
 						h, ok := item.(map[string]any)
 						if !ok {
 							return nil, errors.New("hook 命令条目无效")
 						}
 						command, _ := h["command"].(string)
-						if !ownsHookCommand(command, prefix) && !(sharedCodex && ownedWindowsCodex(command, event)) {
+						if ownsHookCommand(command, prefix) || sharedCodex && ownedWindowsCodex(command, event) {
+							if firstOwned < 0 {
+								firstOwned = len(rest)
+							}
+						} else {
 							rest = append(rest, item)
 						}
 					}
-					if len(rest) == 0 {
-						continue
+					if firstOwned >= 0 {
+						// Codex信任绑定组和处理器位置；已有自有项优先原位替换。
+						if replacement != nil && !placed {
+							sameMatcher := group["matcher"] == matcher || group["matcher"] == nil && matcher == ""
+							if direct[event] && len(rest) == 0 {
+								kept = append(kept, replacement)
+								placed = true
+								continue
+							}
+							if !direct[event] && (len(rest) == 0 || sameMatcher) {
+								// 混合组不能改其他插件的匹配条件；条件不同则在末尾独立安装。
+								if !sameMatcher {
+									group["matcher"] = matcher
+								}
+								rest = slices.Insert(rest, firstOwned, any(handler))
+								placed = true
+							}
+						}
+						if len(rest) == 0 {
+							continue
+						}
+						group["hooks"] = rest
 					}
-					group["hooks"] = rest
 				}
 				kept = append(kept, group)
 			}
+			if replacement != nil && !placed {
+				kept = append(kept, replacement)
+			}
 			events[event] = kept
-		}
-		direct := map[string]bool{}
-		for _, event := range p.DirectHooks {
-			direct[event] = true
-		}
-		for event, matcher := range p.Hooks {
-			if !enable {
-				break
-			}
-			// Codex的结束和中断事件上限为三秒；其他事件保留冷启动余量。
-			timeout := 5
-			if p.ID == "codex" && (event == "SessionEnd" || event == "Interrupt") {
-				timeout = 3
-			}
-			handler := map[string]any{"type": "command", "command": hookCommand(prefix, event), "timeout": timeout}
-			if sharedCodex {
-				windows := windowsCommands[event]
-				if windows == "" {
-					windows, err = codexWSLCommand(exe, cfg, event)
-					if err != nil {
-						return nil, err
-					}
-				}
-				handler["command_windows"] = windows
-			}
-			var entry any = map[string]any{"matcher": matcher, "hooks": []any{handler}}
-			if direct[event] {
-				entry = handler
-			}
-			entries, _ := events[event].([]any)
-			events[event] = append(entries, entry)
 		}
 		root[key] = events
 	}
 	data, err := json.MarshalIndent(root, "", "  ")
-	return append(data, '\n'), err
+	if err != nil {
+		return nil, err
+	}
+	// 内容没有变化时保留原始格式，让后台同步和安装核验都不重写用户文件。
+	var original map[string]any
+	if json.Unmarshal(raw, &original) == nil {
+		canonical, err := json.MarshalIndent(original, "", "  ")
+		if err == nil && bytes.Equal(data, canonical) {
+			return raw, nil
+		}
+	}
+	return append(data, '\n'), nil
 }
 
 type installJournal struct {

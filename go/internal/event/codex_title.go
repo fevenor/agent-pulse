@@ -81,6 +81,11 @@ func codexSessionTitleAt(sessionID, home string) string {
 
 // 按精确会话或宿主给出的日志路径查询身份，不打开日志正文，不按标题猜记忆任务。
 func codexInternalSession(id, transcript string) bool {
+	// Hindsight仓库勘察以普通exec启动，数据库仍标为user；只认明确的后台进程标记。
+	// 单独禁用Hindsight hooks不代表子任务，不按无标题、exec来源或提示词猜测。
+	if os.Getenv("HINDSIGHT_DISABLE_HOOKS") == "1" && strings.TrimSpace(os.Getenv("HINDSIGHT_MCP_PROJECT_CWD")) != "" {
+		return true
+	}
 	home := strings.TrimSpace(os.Getenv("CODEX_HOME"))
 	if home == "" {
 		user, err := os.UserHomeDir()

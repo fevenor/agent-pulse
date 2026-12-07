@@ -71,7 +71,7 @@ func TestArchiveReadsCompleteHistoryAndPreservesFutureEvents(t *testing.T) {
 		t.Fatal("后续新事件仍应未读", snapshot.Unread)
 	}
 	no := false
-	if err = h.ManageSession(ctx, protocol.SessionChange{SessionKey: key, LastEventID: future.EventID, ManagementVersion: 1, Archived: &no}); err != nil {
+	if err = h.ManageSession(ctx, protocol.SessionChange{SessionKey: key, LastEventID: future.EventID, ManagementVersion: 2, Archived: &no}); err != nil {
 		t.Fatal(err)
 	}
 	events, _ = h.SessionHistory(ctx, key, 0, 200)
@@ -139,7 +139,7 @@ func TestBatchArchiveReportsConflictsWithoutBlockingOtherSessions(t *testing.T) 
 	}
 	snapshot, _ := h.Snapshot(ctx)
 	for _, session := range snapshot.Sessions {
-		if session.Archived == (session.SessionID == "changed") {
+		if session.Archived == (session.SessionID == "changed") || session.Archived && session.OverrideState != "closed" {
 			t.Fatal("批量结果不一致", session)
 		}
 	}

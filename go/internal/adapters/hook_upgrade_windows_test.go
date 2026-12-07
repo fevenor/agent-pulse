@@ -46,8 +46,8 @@ func TestWindowsHookUpgradeReplacesPriorExecutable(t *testing.T) {
 		}
 	}
 	want := hookCommand(hookCommandPrefix(exe, cfg, "antigravity"), "Stop")
-	if len(commands) != 2 || commands[0] != other || commands[1] != want {
-		t.Fatal("跨版本升级须替换旧入口并保留其他配置的钩子")
+	if len(commands) != 2 || commands[0] != want || commands[1] != other {
+		t.Fatal("跨版本升级须原位替换旧入口并保留其他配置的钩子位置")
 	}
 	again, err := hookConfig(config.Bridge{}, cfg, p, current)
 	if err != nil || string(again) != string(current) {

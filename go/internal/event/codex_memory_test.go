@@ -47,3 +47,48 @@ func TestCodexMemoryWindowsPathInWSL(t *testing.T) {
 		t.Fatal("共享钩子的Windows路径识别错误")
 	}
 }
+
+// Hindsight勘察继承两个明确标记；无原生名称或单独关闭记忆hook的正常CLI仍应采集。
+func TestCodexHindsightSurveyDoesNotEmitOrRegisterObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name, disabled, project string
+		survey                  bool
+	}{
+		{"后台仓库勘察", "1", "/project", true},
+		{"普通未命名CLI", "", "", false},
+		{"仅禁用记忆hook", "1", "", false},
+		{"仅指定记忆项目", "", "/project", false},
+		{"明确未禁用", "0", "/project", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, path := terminalFixture(t)
+			t.Setenv("HINDSIGHT_DISABLE_HOOKS", tc.disabled)
+			t.Setenv("HINDSIGHT_MCP_PROJECT_CWD", tc.project)
+			for _, hook := range []string{"SessionStart", "UserPromptSubmit", "Stop", "SessionEnd", "Interrupt", "PostToolUse", "PermissionRequest", "PreToolUse"} {
+				tool := "request_user_input"
+				if hook == "PermissionRequest" {
+					tool = "Bash"
+				}
+				raw, err := json.Marshal(Hook{SessionID: "main", TurnID: "current", Transcript: path, CWD: "/project", Source: "exec", Tool: tool})
+				if err != nil {
+					t.Fatal(err)
+				}
+				e, err := Convert("codex", "survey-test", hook, raw, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.survey && e != nil {
+					t.Fatalf("后台勘察%s产生了事件：%+v", hook, e)
+				}
+				if !tc.survey && hook != "Stop" && e == nil {
+					t.Fatalf("普通主会话%s被误过滤", hook)
+				}
+				observation := CodexObservation(hook, raw)
+				wantObservation := !tc.survey && (hook == "UserPromptSubmit" || hook == "Stop")
+				if (observation != nil) != wantObservation {
+					t.Fatalf("%s终态观察登记不符合后台任务过滤：%+v", hook, observation)
+				}
+			}
+		})
+	}
+}
